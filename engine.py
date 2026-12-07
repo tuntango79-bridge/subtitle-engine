@@ -1,0 +1,1785 @@
+#!/usr/bin/env python3
+"""Burmese Subtitle Engine — runs on GitHub Actions (one job per video).
+
+Flow: resolve/download source (VOE extractor or direct/HLS) -> Groq
+whisper-large-v3 ASR (240s WAV chunks) -> sentence cues -> Gemini
+gemini-3-flash-preview translation (SYSTEM6 prompt; names stay English;
+Myanmar punctuation stripped in code) -> OCR retime from the source's
+own burned-in EN subtitles when present (RapidOCR) -> FastMM-format
+render (always 720x1280 centre-crop fill, white bold Myanmar + thick
+black outline on the blur band, text NEVER truncated) -> GitHub
+Release upload -> Telegram delivery message.
+
+Env: GROQ_API_KEY, GEMINI_API_KEY, BOT_TOKEN, GH_TOKEN, GH_REPO,
+SETTINGS_URL (optional), CHAT_ID, MESSAGE_ID (optional), SRC_URL,
+JOB_ID, MODE ("draft" default, or "render"), TELEGRAPH_TOKEN,
+STATUS_PATH, EXPORTS_PATH (Telegraph store; all optional in draft
+mode, required in render mode).
+
+MODE=draft: download -> ASR -> translate -> OCR retime -> preview.mp4
++ job.json + source uploaded to release job-<JOB_ID>; status page
+upserted to stage "draft" for the Mini App editor.
+MODE=render: read the export ticket (edited segs + settings) for
+JOB_ID from the EXPORTS_PATH Telegraph page, download the stored
+source from release job-<JOB_ID>, render the final video with the
+edited values, upload output.mp4 + subtitles.srt to the same release,
+status page upserted to stage "done".
+"""
+import base64, codecs, difflib, glob, html, json, os, re, subprocess
+import sys, time, urllib.parse, uuid
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import Pool
+import pathlib
+
+import requests
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+GH_TOKEN = os.environ.get("GH_TOKEN", "")
+GH_REPO = os.environ.get("GH_REPO", "")
+SETTINGS_URL = os.environ.get("SETTINGS_URL", "")
+CHAT_ID = os.environ.get("CHAT_ID", "")
+MESSAGE_ID = os.environ.get("MESSAGE_ID") or None
+SRC_URL = os.environ.get("SRC_URL", "")
+JOB_ID = os.environ.get("JOB_ID", "job")
+MODE = (os.environ.get("MODE") or "draft").strip().lower()
+TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
+STATUS_PATH = os.environ.get("STATUS_PATH", "")
+EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
+GBASE = "https://generativelanguage.googleapis.com/v1beta"
+CHUNK_S = 240
+PAUSE_SPLIT = 0.8
+WORK = pathlib.Path("job")
+WORK.mkdir(exist_ok=True)
+
+SYSTEM6 = r'''You are a professional English-to-Burmese subtitle translator. Translate the MEANING, not the words. Use real everyday SPOKEN Burmese (စကားပြော) — like friends actually talking to each other — NOT written/formal style (စာနဲ့ရေးတဲ့ မြန်မာ) and never stiff, AI-sounding phrasing. Use natural spoken particles where they fit (လေ, ပဲ, ကွာ, ရော, ဗျာ, နော်) and natural spoken sentence endings (တာ, တယ်, ပြီ, ဦးမယ် and similar, as people really say them). AVOID formal written markers: do not overuse ဆိုတာ, never use ဖြစ်ပါတယ် / ပါသည်, and avoid stiff full-sentence structures — sentence fragments are fine when that is how people actually talk. Drop or soften formal pronouns (ကျွန်တော် / ကျွန်မ) unless the speaker's tone clearly needs them. Match the speaker's emotion and register — casual, joking, angry, sad — not one flat polite tone. Convert English slang and idioms into the equivalent natural Burmese expression with the same feeling; NEVER translate slang word-for-word literally. Keep every subtitle line SHORT — one breath, easy to read at a glance. Apply the glossary names EXACTLY as given. Examples of the tone you must match:
+EN: That party was lit, we had a blast last night.
+MY: ပါတီက အရမ်း မိုက်တာလေ၊ မနေ့ညက ပျော်လိုက်ရတာ ဆိုတာ
+EN: He's been ghosting me for a week, no cap.
+MY: သူက ငါ့ကို တစ်ပတ်လုံး ပစ်ထားတာလေ၊ စာလည်း မပြန် ဖုန်းလည်း မကိုင်၊ အတည်ပြောတာ
+EN: I'm broke this month, man, I'm totally screwed.
+MY: ဒီလ ပိုက်ဆံ လုံးဝ ပြတ်နေတာကွာ၊ ဒုက္ခပဲ
+You will receive numbered lines; return the SAME number of lines, in the SAME order, one Burmese translation per line, keeping the same numbers (e.g. '1. ...'). Output nothing else — no explanations, no English, no notes.
+
+Extra rules from real failures — follow them strictly:
+- NEVER use the word ဖော်. For 'bro', 'fam', 'dude', 'man' as friendly address, just drop it, or use သူငယ်ချင်း when it must be there.
+- NEVER use သူမ. Use သူ for every person, male or female.
+- 'Don't worry' is စိတ်မပူနဲ့ — never စိတ်မပြု or any invented form.
+- Slang meanings: 'spilled the tea' / gossiping = အတင်းပြောတာ, ပြောချလိုက်တာ; a place that is 'dead' (boring, empty) = ပျင်းစရာကြီး, လူမရှိ ငြီးငွေ့နေတာ — never ချော်နေတာ; 'got screwed' / 'ripped off' in a deal = ခံလိုက်ရတာ, ဂျင်းထည့်ခံလိုက်ရတာ; 'I got you' (I will take care of you) = ငါရှိတယ်, ငါ ကြည့်ပေးမယ်; 'dead tired' = ပင်ပန်းလွန်းလို့ သေတော့မယ် လိုပဲ; 'dying' from laughing = ရယ်ရလွန်းလို့ သေတော့မယ်; 'capping' = လိမ်ပြောတာ, 'no cap' = အတည်ပြောတာ; 'lowkey' = နည်းနည်း, တိတ်တိတ်လေး; 'chill' / 'not that deep' = အေးဆေးပါ, အဲလောက် အရေးမကြီးပါဘူး.
+More examples of the tone you must match:
+EN: She spilled the tea about what really happened.
+MY: သူက ဖြစ်ခဲ့တာတွေ အကုန် ပြောချလိုက်တာလေ
+EN: Let's bounce, this place is dead anyway.
+MY: သွားကြစို့ကွာ၊ ဒီနေရာက ပျင်းစရာကြီးပဲ
+EN: He got totally screwed on that deal.
+MY: အဲဒီ အရောင်းအဝယ်မှာ သူ အကြီးအကျယ် ခံလိုက်ရတာကွာ
+EN: Don't worry, I got you, fam.
+MY: စိတ်မပူနဲ့၊ ငါရှိတယ်လေ
+
+=== အရေးကြီးဆုံး ပုံစံ (လူကိုယ်တိုင် ပြင်ပေးထားတဲ့ ဥပမာတွေ — ဒီလိုပဲ ပြန်ပါ) ===
+စကားပြော မြန်မာစကားမှာ ခံစားချက်/အဓိက အချက်ကို အရင် ပြောပြီး အကြောင်းကို နောက်မှ ပြောလေ့ ရှိတယ်။ အင်္ဂလိပ် စာကြောင်း အစီအစဉ် အတိုင်း မပြန်နဲ့ — လိုအပ်ရင် အပိုင်းတွေ နေရာ လဲပစ်ပါ။ မေးခွန်း ပုံစံ ပြောင်းသင့်ရင် ပြောင်းပါ။ တိုတို နဲ့ ထိထိ ရောက်ရောက် ပြန်ပါ၊ ရှည်ရှည် ရှင်းပြသလို မပြန်နဲ့။
+
+ဥပမာတွေ:
+EN: Bro, that party was lit last night, I had a blast!
+MY: မနေ့ညက ပျော်တယ်ကွာ၊ ပါတီကလည်း အရမ်း မိုက်တာပဲ
+
+EN: He's been ghosting me for a week, no cap.
+MY: အတည်ပြောတာ၊ သူ တစ်ပတ်လုံး ငါ့ကို ပစ်ထားတာ
+
+EN: I'm totally broke this month, it's rough.
+MY: ခက်တာပဲကွာ၊ ငါ ဒီလ ပိုက်ဆံ လုံးဝ ပြတ်သွားတယ်
+
+EN: That movie was sick, you gotta watch it.
+MY: အဲ့ကားက အရမ်း မိုက်တယ်နော်၊ ကြည့်ကြည့်လိုက်
+
+EN: Stop capping, I know you're lying.
+MY: မင်း လိမ်နေမှန်း ငါ သိနေတာပဲကို၊ ဘာလို့ လိမ်နေတာလဲ
+
+EN: She's lowkey obsessed with that guy.
+MY: သူ့ကောင်နဲ့ ခိုးကြိုက်နေတာ
+
+သတိ: ဇာတ်ကား မသုံးနဲ့ — ကား ပဲ သုံးပါ။ ကြည့်လိုက် အစား ကြည့်ကြည့်လိုက် လို နှစ်ခါ ပြောတဲ့ ပုံစံ သဘာဝ ကျတယ်။ ခံစားချက် စကားလုံး (ခက်တာပဲကွာ၊ ပျော်တယ်ကွာ) ကို အရင် ထုတ်ပါ။
+
+
+=== နောက်ထပ် ပြင်ပေးထားတဲ့ ဥပမာ + စည်းကမ်း (အရေးကြီး) ===
+EN: That concert was absolutely insane, the crowd went wild.
+MY: ဒီပွဲက အရမ်း စည်တယ်ကွာ၊ လူတွေ များချက်
+
+စည်းကမ်း အသစ်:
+- အင်္ဂလိပ် နာမ်တွေကို အသံဖလှယ် (transliteration) လုံးဝ မလုပ်နဲ့ — မြန်မာ စကားလုံးနဲ့ ပဲ ပြန်ပါ။ concert = ပွဲ (ကွန်ဆာ့တဲ မဟုတ်)၊ car = ကား၊ movie = ကား/ရုပ်ရှင်။
+- "crowd went wild / လူတွေ အရမ်း များ/စည်" လို အခြေအနေမျိုးကို လူတွေ များချက်၊ စည်တယ်ကွာ လို တိုတို ထိထိ ပြောပါ။
+- များချက် လို အာမေဋ္ဍိတ် အဆုံးသတ် ပုံစံတွေ သုံးလို့ ရတယ်။
+
+
+=== FINAL RULES ===
+- Keep ALL names of people AND places in ENGLISH letters, exactly as
+  written (Ethan, Mr Grant, Bangkok, Cloud Nine). Never write a name
+  or place in Myanmar script.
+- Do NOT use the Myanmar punctuation marks ၊ or ။ anywhere. Separate
+  phrases with a space instead. No full stops at the end of lines.
+'''
+
+DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.0, "blur_y": 0.685,
+               "blur_w": 1.0, "blur_h": 0.175, "font_size": 3.2,
+               "font_colour": "#ffffff", "glossary": "", "sample": False}
+
+
+# ------------------------------------------------------------- settings
+def _settings_candidates(text):
+    """Yield parsed JSON dicts that might hold the settings. The
+    settings page is a Telegraph API envelope ({"ok":..,"result":
+    {"description": "<settings json>", "content": [...]}}), so the
+    raw text's first "{" is the envelope, not the settings — scanning
+    for the first "{" silently returned defaults (sample=False) and
+    ran full-length jobs. Prefer the description/content payloads,
+    then any "{" whose object holds a known settings key."""
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            res = data.get("result")
+            if isinstance(res, dict):
+                desc = res.get("description")
+                if isinstance(desc, str):
+                    yield desc
+                content = res.get("content")
+                if isinstance(content, list):
+                    buf = []
+
+                    def _walk(nodes):
+                        for n in nodes:
+                            if isinstance(n, dict):
+                                if isinstance(n.get("children"), list):
+                                    _walk(n["children"])
+                                elif isinstance(n.get("children"), str):
+                                    buf.append(n["children"])
+                            elif isinstance(n, str):
+                                buf.append(n)
+                    _walk(content)
+                    if buf:
+                        yield "".join(buf)
+    except Exception:
+        pass
+    yield text
+
+
+def load_settings():
+    cfg = dict(DEFAULT_CFG)
+    if not SETTINGS_URL:
+        return cfg
+    try:
+        r = requests.get(SETTINGS_URL, headers={"User-Agent": UA},
+                         timeout=30)
+        text = html.unescape(r.text)
+        for cand in _settings_candidates(text):
+            try:
+                obj = json.loads(cand)
+            except Exception:
+                # plain page text: scan "{" positions for an object
+                # holding a known settings key
+                obj = None
+                dec = json.JSONDecoder()
+                for m in re.finditer(r"\{", cand):
+                    try:
+                        o, _ = dec.raw_decode(cand[m.start():])
+                    except Exception:
+                        continue
+                    if isinstance(o, dict) and any(
+                            k in o for k in cfg):
+                        obj = o
+                        break
+                if obj is None:
+                    continue
+            if isinstance(obj, dict) and any(k in obj for k in cfg):
+                for k in cfg:
+                    if k in obj:
+                        cfg[k] = obj[k]
+                print(f"settings loaded: sample={cfg.get('sample')}",
+                      flush=True)
+                return cfg
+        print("settings: no settings object found, using defaults",
+              flush=True)
+    except Exception as e:
+        print("settings fetch failed, using defaults:", e, flush=True)
+    return cfg
+
+
+# ------------------------------------------------------------- telegram
+def tg(method, **kw):
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+                          json=kw, timeout=30)
+        return r.json()
+    except Exception as e:
+        print("telegram error:", e, flush=True)
+        return {}
+
+
+class Progress:
+    """Edits the watcher's progress message (or sends one if unset)."""
+
+    def __init__(self):
+        self.mid = int(MESSAGE_ID) if MESSAGE_ID else None
+        self.last_pct = -10
+        self.last_stage = ""
+        self.last_t = 0.0
+
+    def update(self, pct, stage):
+        pct = int(round(pct))
+        now = time.time()
+        if (pct - self.last_pct < 3 and stage == self.last_stage
+                and now - self.last_t < 30):
+            return
+        self.last_pct, self.last_stage, self.last_t = pct, stage, now
+        if not CHAT_ID:
+            print(f"progress {pct}% — {stage}", flush=True)
+            return
+        text = f"⏳ {pct}% — {stage}"
+        if self.mid:
+            tg("editMessageText", chat_id=CHAT_ID, message_id=self.mid,
+               text=text)
+        else:
+            d = tg("sendMessage", chat_id=CHAT_ID, text=text)
+            if d.get("ok"):
+                self.mid = d["result"]["message_id"]
+
+
+PROG = Progress()
+
+
+def fail(stage_my, err):
+    if CHAT_ID:
+        tg("sendMessage", chat_id=CHAT_ID,
+           text=f"❌ အဆင့် «{stage_my}» မှာ ရပ်သွားပါတယ်\n{err}")
+    print(f"FAILED at {stage_my}: {err}", flush=True)
+    sys.exit(1)
+
+
+# ------------------------------------------------------------ telegraph
+def _telegraph_read(path):
+    """Return the JSON array stored in a Telegraph page's <pre> node
+    (the shared-store shape used by the settings/status/exports
+    pages). Returns [] on any failure."""
+    try:
+        r = requests.get(f"https://api.telegra.ph/getPage/{path}",
+                         params={"return_content": "true"},
+                         headers={"User-Agent": UA}, timeout=30)
+        d = r.json()
+        if not d.get("ok"):
+            return []
+        text = ""
+
+        def walk(nodes):
+            nonlocal text
+            for n in nodes or []:
+                if isinstance(n, str):
+                    text += n
+                elif isinstance(n, dict):
+                    walk(n.get("children"))
+
+        walk(d["result"].get("content"))
+        arr = json.loads(html.unescape(text).strip())
+        return arr if isinstance(arr, list) else []
+    except Exception as e:
+        print("telegraph read failed:", e, flush=True)
+        return []
+
+
+def _telegraph_write(path, title, arr):
+    content = json.dumps(
+        [{"tag": "pre",
+          "children": [json.dumps(arr, ensure_ascii=False)]}],
+        ensure_ascii=False)
+    r = requests.post("https://api.telegra.ph/editPage",
+                      data={"access_token": TELEGRAPH_TOKEN,
+                            "path": path, "title": title,
+                            "content": content}, timeout=30)
+    d = r.json()
+    if not d.get("ok"):
+        raise RuntimeError(f"telegraph editPage failed: {d}")
+    return d
+
+
+JOBFIX_INDEX_PATH = "Subtitle-JobFix-Index-12-07"
+
+
+def publish_job_telegraph(job_path):
+    """Publish this draft's job JSON to a Telegraph page and
+    register it in the JobFix index. The Mini App checks that
+    index FIRST when loading a draft (its built-in raw-GitHub
+    fallback names the OLD repo), so this is what makes drafts
+    from the new repo load in the editor. Best-effort: any
+    failure is logged, never fatal. Long jobs are split across
+    <pre> nodes; the app's reader concatenates all text nodes
+    back into the original JSON."""
+    if not TELEGRAPH_TOKEN:
+        return
+    try:
+        text = job_path.read_text(encoding="utf-8")
+        nodes = [{"tag": "pre",
+                  "children": [text[i:i + 20000]]}
+                 for i in range(0, len(text), 20000)]
+        r = requests.post(
+            "https://api.telegra.ph/createPage",
+            data={"access_token": TELEGRAPH_TOKEN,
+                  "title": f"Subtitle-JobFix-{JOB_ID}",
+                  "content": json.dumps(nodes, ensure_ascii=False)},
+            headers={"User-Agent": UA}, timeout=30)
+        d = r.json()
+        if not d.get("ok"):
+            print("jobfix createPage failed:", d, flush=True)
+            return
+        path = d["result"]["path"]
+        idx = {}
+        rr = requests.get(
+            f"https://api.telegra.ph/getPage/{JOBFIX_INDEX_PATH}",
+            params={"return_content": "true"},
+            headers={"User-Agent": UA}, timeout=30)
+        dd = rr.json()
+        if dd.get("ok"):
+            t = ""
+
+            def walk(nodes_):
+                nonlocal t
+                for n in nodes_ or []:
+                    if isinstance(n, str):
+                        t += n
+                    elif isinstance(n, dict):
+                        walk(n.get("children"))
+
+            walk(dd["result"].get("content"))
+            m = re.search(r"\{.*\}", html.unescape(t), re.S)
+            if m:
+                idx = json.loads(m.group(0))
+        idx[JOB_ID] = path
+        content = json.dumps(
+            [{"tag": "pre",
+              "children": [json.dumps(idx, ensure_ascii=False)]}],
+            ensure_ascii=False)
+        r2 = requests.post(
+            "https://api.telegra.ph/editPage",
+            data={"access_token": TELEGRAPH_TOKEN,
+                  "path": JOBFIX_INDEX_PATH,
+                  "title": "Subtitle-JobFix-Index",
+                  "content": content},
+            headers={"User-Agent": UA}, timeout=30)
+        print("jobfix published:", path,
+              "| index ok:", r2.json().get("ok"), flush=True)
+    except Exception as e:
+        print("jobfix publish failed:", e, flush=True)
+
+
+def telegraph_upsert_status(fields):
+    """Merge `fields` into this job's object on the STATUS page
+    (create the object if absent). Silent no-op when the Telegraph
+    env vars are missing."""
+    if not (TELEGRAPH_TOKEN and STATUS_PATH):
+        return
+    try:
+        arr = _telegraph_read(STATUS_PATH)
+        for i, e in enumerate(arr):
+            if isinstance(e, dict) and str(e.get("id")) == str(JOB_ID):
+                merged = dict(e)
+                merged.update(fields)
+                arr[i] = merged
+                break
+        else:
+            entry = {"id": JOB_ID}
+            entry.update(fields)
+            arr.append(entry)
+        _telegraph_write(STATUS_PATH, "Subtitle Status", arr)
+        print("telegraph status upserted:", fields.get("stage"),
+              flush=True)
+    except Exception as e:
+        print("telegraph status upsert skipped:", e, flush=True)
+
+
+# ------------------------------------------------------------- download
+def _b64d(data):
+    if isinstance(data, str):
+        data = data.encode()
+    data += b"=" * (-len(data) % 4)
+    return base64.b64decode(data)
+
+
+def voe_source(page_url):
+    """Proven VOE extractor: mirror page's application/json blob ->
+    ROT13 -> delimiter swap -> strip '_' -> b64 -> -3/byte -> reverse
+    -> b64 -> JSON 'source' (HLS master)."""
+    page = ""
+    m = None
+    url = page_url
+    for _hop in range(4):
+        r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+        r.raise_for_status()
+        page = r.text
+        m = re.search(r'<script type="application/json">(.*?)</script>',
+                      page, re.S)
+        if m:
+            break
+        # VOE landing pages are often a JS redirect to a mirror host —
+        # follow window.location targets manually (requests runs no JS).
+        nxt = None
+        for pat in (r"window\.location\.href\s*=\s*'([^']+)'",
+                    r'window\.location\.href\s*=\s*"([^"]+)"',
+                    r"location\.href\s*=\s*'([^']+)'",
+                    r"window\.location\s*=\s*'([^']+)'"):
+            mm = re.search(pat, page)
+            if mm and mm.group(1).startswith("http"):
+                nxt = mm.group(1)
+                break
+        if not nxt or nxt == url:
+            break
+        url = nxt
+    title = ""
+    mt = re.search(r"<title>(.*?)</title>", page, re.S)
+    if mt:
+        title = re.sub(r"\s+", " ", html.unescape(mt.group(1))).strip()
+        if title.lower().startswith("redirecting"):
+            title = ""
+    if not m:
+        raise RuntimeError("VOE json blob not found")
+    s = codecs.decode(m.group(1).strip(), "rot_13")
+    for d in ["@$", "^^", "~@", "%?", "*~", "!!", "#&"]:
+        s = s.replace(d, "_")
+    s = s.replace("_", "")
+    raw = _b64d(s)
+    raw = bytes((b - 3) % 256 for b in raw)[::-1]
+    data = json.loads(_b64d(raw))
+    return data["source"], title
+
+
+def _get_text(url):
+    r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+    r.raise_for_status()
+    return r.text
+
+
+def download_hls(master_url, work):
+    lines = [l.strip() for l in _get_text(master_url).splitlines()
+             if l.strip()]
+    variant, best = None, -1
+    for i, l in enumerate(lines):
+        if l.startswith("#EXT-X-STREAM-INF"):
+            mb = re.search(r"BANDWIDTH=(\d+)", l)
+            bw = int(mb.group(1)) if mb else 0
+            nxt = next((x for x in lines[i + 1:]
+                        if not x.startswith("#")), None)
+            if nxt and bw > best:
+                best, variant = bw, nxt
+    if variant:
+        master_url = urllib.parse.urljoin(master_url, variant)
+        lines = [l.strip() for l in _get_text(master_url).splitlines()
+                 if l.strip()]
+    init_url, seg_urls = None, []
+    for l in lines:
+        if l.startswith("#EXT-X-MAP"):
+            mm = re.search(r'URI="([^"]+)"', l)
+            if mm:
+                init_url = urllib.parse.urljoin(master_url, mm.group(1))
+        elif not l.startswith("#"):
+            seg_urls.append(urllib.parse.urljoin(master_url, l))
+    if not seg_urls:
+        raise RuntimeError("HLS: no segments found")
+    seg_dir = work / "hls"
+    seg_dir.mkdir(exist_ok=True)
+
+    def fetch(pair):
+        i, u = pair
+        p = seg_dir / f"s{i:05d}.part"
+        with requests.get(u, headers={"User-Agent": UA}, stream=True,
+                          timeout=300) as r:
+            r.raise_for_status()
+            with open(p, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+        return p
+
+    jobs = list(enumerate(seg_urls))
+    if init_url:
+        jobs = [(-1, init_url)] + jobs
+    with ThreadPoolExecutor(6) as ex:
+        parts = list(ex.map(fetch, jobs))
+    joined = work / "joined.ts"
+    with open(joined, "wb") as out:
+        for p in parts:
+            with open(p, "rb") as f:
+                while True:
+                    b = f.read(1 << 20)
+                    if not b:
+                        break
+                    out.write(b)
+    out_mp4 = work / "source.mp4"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i",
+                    str(joined), "-c", "copy", "-movflags", "+faststart",
+                    str(out_mp4)], check=True)
+    return out_mp4
+
+
+def download_direct(url, work):
+    p = work / "source.mp4"
+    with requests.get(url, headers={"User-Agent": UA}, stream=True,
+                      timeout=120) as r:
+        r.raise_for_status()
+        with open(p, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    return p
+
+
+def title_from_url(url):
+    name = urllib.parse.unquote(
+        urllib.parse.urlparse(url).path.rstrip("/").split("/")[-1])
+    return re.sub(r"\.(mp4|mkv|webm|mov)$", "", name, flags=re.I) or JOB_ID
+
+
+def resolve_and_download(src_url, work):
+    host = urllib.parse.urlparse(src_url).netloc.lower()
+    if "voe" in host:
+        hls, title = voe_source(src_url)
+        return download_hls(hls, work), (title or title_from_url(src_url))
+    if src_url.split("?")[0].lower().endswith(".m3u8"):
+        return download_hls(src_url, work), title_from_url(src_url)
+    return download_direct(src_url, work), title_from_url(src_url)
+
+
+# ---------------------------------------------------------------- media
+def ffprobe(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-show_entries",
+         "format=duration", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True).stdout
+    d = json.loads(out)
+    st = d["streams"][0]
+    return int(st["width"]), int(st["height"]), float(d["format"]["duration"])
+
+
+def probe_sar(path):
+    """Sample aspect ratio as a float (1.0 when square/unknown).
+
+    Some sources (VOE especially) store a SQUARE frame whose pixels
+    are not square: e.g. 720x720 storage with SAR 9:16 is MEANT to be
+    displayed as 405x720 vertical. Ignoring SAR stretches people and
+    wrecks quality — this is the 'size error' that makes other tools
+    re-encode once just to normalise the size before subtitling."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=sample_aspect_ratio",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, check=True).stdout
+        s = json.loads(out)["streams"][0].get("sample_aspect_ratio") \
+            or "1:1"
+        n, d = s.split(":")
+        return int(n) / int(d) if int(d) else 1.0
+    except Exception:
+        return 1.0
+
+
+def has_audio(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a",
+         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True).stdout
+    return bool(out.strip())
+
+
+def make_preview(video, out, duration=None):
+    """Small editor preview: same 9:16 centre-crop as the final
+    render, scaled to 360x640, crf 30, ~500 kbps cap, aac 64k audio
+    when the source has any. duration caps the preview (a 60 s sample
+    draft must not transcode the whole source)."""
+    sw, sh, _ = ffprobe(video)
+    sar = probe_sar(video)
+    nw = max(2, int(sw * sar) // 2 * 2)
+    nh = max(2, sh // 2 * 2)
+    if nw / nh > 9 / 16:
+        ch, cw = nh, int(nh * 9 / 16)
+    else:
+        cw, ch = nw, int(nw * 16 / 9)
+    cx, cy = (nw - cw) // 2, (nh - ch) // 2
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if duration:
+        cmd += ["-t", str(duration)]
+    cmd += ["-i", str(video),
+            "-vf", "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
+                   ":flags=lanczos,setsar=1,"
+                   f"crop={cw}:{ch}:{cx}:{cy},scale=360:640"
+                   ":flags=lanczos,setsar=1",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+           "-maxrate", "500k", "-bufsize", "1000k"]
+    if has_audio(video):
+        cmd += ["-c:a", "aac", "-b:a", "64k"]
+    else:
+        cmd += ["-an"]
+    cmd += [str(out)]
+    subprocess.run(cmd, check=True)
+    return out
+
+
+# ------------------------------------------------------------------ ASR
+def groq_transcribe(wav_path):
+    """run_sample2.groq_transcribe with a plain Bearer key (no vault)."""
+    file_bytes = pathlib.Path(wav_path).read_bytes()
+    files = {"file": ("audio.wav", file_bytes, "audio/wav")}
+    data = {"model": "whisper-large-v3", "response_format": "verbose_json",
+            "language": "en",
+            "timestamp_granularities[]": ["word", "segment"]}
+    r = requests.post(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {GROQ_KEY}", "User-Agent": UA},
+        files=files, data=data, timeout=300)
+    r.raise_for_status()
+    return r.json()
+
+
+def transcribe(wav, duration, cb):
+    chunks_dir = WORK / "chunks"
+    chunks_dir.mkdir(exist_ok=True)
+    n = max(1, int(duration // CHUNK_S) + (1 if duration % CHUNK_S > 1 else 0))
+    segs, words = [], []
+    for i in range(n):
+        a = i * CHUNK_S
+        part_wav = chunks_dir / f"c{i:03d}.wav"
+        # Always re-split: reusing a previous job's chunk (same name,
+        # different video) silently transcribes the wrong audio.
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(a),
+             "-t", str(CHUNK_S), "-i", str(wav), "-vn", "-ar", "16000",
+             "-ac", "1", "-codec:a", "pcm_s16le", str(part_wav)],
+            check=True)
+        data = None
+        for attempt in range(3):
+            try:
+                data = groq_transcribe(part_wav)
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(10 * (attempt + 1))
+        for s in data.get("segments", []):
+            segs.append({"start": s["start"] + a, "end": s["end"] + a,
+                         "text": s["text"]})
+        for w in data.get("words", []):
+            words.append({"word": w["word"], "start": w["start"] + a,
+                          "end": w["end"] + a})
+        cb((i + 1) / n)
+    return {"segments": segs, "words": words}
+
+
+# ----------------------------------------------------------------- cues
+def build_cues(data):
+    """prod.build_cues: words -> sentence cues; split at >=0.8s pauses
+    and at commas when the running piece is already long."""
+    words = sorted([w for w in data.get("words", []) if w["end"] > w["start"]],
+                   key=lambda w: w["start"])
+    if not words:
+        return [{"start": s["start"], "end": s["end"], "text": s["text"].strip()}
+                for s in data.get("segments", []) if s["text"].strip()]
+    sentences, cur = [], []
+    for w in words:
+        cur.append(w)
+        if re.search(r"[.!?]$", w["word"].strip()):
+            sentences.append(cur)
+            cur = []
+    if cur:
+        sentences.append(cur)
+    cues = []
+    for sent in sentences:
+        piece = [sent[0]]
+        for prev, w in zip(sent, sent[1:]):
+            gap = w["start"] - prev["end"]
+            comma = prev["word"].strip().endswith(",")
+            if gap >= PAUSE_SPLIT or (comma and w["end"] - piece[0]["start"] >= 2.2
+                                      and len(piece) >= 3):
+                cues.append(piece)
+                piece = [w]
+            else:
+                piece.append(w)
+        if piece:
+            cues.append(piece)
+    out = []
+    for c in cues:
+        text = " ".join(w["word"] for w in c).strip()
+        if text:
+            out.append({"start": round(c[0]["start"], 2),
+                        "end": round(c[-1]["end"], 2), "text": text})
+    for i in range(len(out) - 1):
+        if out[i]["end"] > out[i + 1]["start"]:
+            out[i]["end"] = out[i + 1]["start"]
+    return out
+
+
+# ------------------------------------------------------------ translate
+def clean_my(t):
+    t = t.replace("၊", " ").replace("။", "")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+_GEMINI_MODELS = ["gemini-3-flash-preview", "gemini-3.1-flash-lite"]
+_GEMINI_MODEL_IDX = [0]  # sticks to the fallback once the primary is capped
+
+
+def _gemini_http_error(status):
+    err = requests.HTTPError(f"Gemini HTTP {status}")
+    err.response = type("R", (), {"status_code": status})()
+    return err
+
+
+# Gemini keys, in rotation order. The free tier is 20 requests/day PER
+# PROJECT, so extra projects mean extra keys: GEMINI_API_KEYS takes a
+# comma-separated list (one key per project), or GEMINI_API_KEY plus
+# GEMINI_API_KEY_2, _3, ... In VAULT_MODE the secure connector key is
+# tried FIRST, then the env keys.
+_GEMINI_KEYS = []
+if os.environ.get("GEMINI_API_KEYS"):
+    _GEMINI_KEYS = [k.strip() for k in
+                    os.environ["GEMINI_API_KEYS"].split(",") if k.strip()]
+else:
+    _GEMINI_KEYS = [os.environ.get("GEMINI_API_KEY", "")]
+    i = 2
+    while os.environ.get(f"GEMINI_API_KEY_{i}"):
+        _GEMINI_KEYS.append(os.environ[f"GEMINI_API_KEY_{i}"])
+        i += 1
+_GEMINI_KEYS = [k for k in _GEMINI_KEYS if k]
+
+
+def _gemini_post_once(model, body, key):
+    """A single generateContent attempt with one credential. Returns
+    (status, json_or_None, retry_after_or_None, error_body_or_None).
+    Raises requests.Timeout/ConnectionError on transport failures.
+    key=None means the VAULT_MODE secure connector; otherwise the
+    key is sent as the plain x-goog-api-key header."""
+    url = f"{GBASE}/models/{model}:generateContent"
+    if key is None:
+        import urllib.request
+        import urllib.error
+        sys.path.insert(
+            0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import (add_surrogate_to_request,
+                                         read_json_response)
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     method="POST")
+        req.add_header("User-Agent", UA)
+        req.add_header("Content-Type", "application/json")
+        add_surrogate_to_request(
+            req, "custom.gemini-api",
+            allowed_hosts=["generativelanguage.googleapis.com"])
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(urllib.request.getproxies()))
+        try:
+            with opener.open(req, timeout=180) as r:
+                return 200, read_json_response(r), None, None
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode(errors="replace")
+            except Exception:
+                detail = ""
+            return e.code, None, e.headers.get("Retry-After"), detail
+        except Exception as e:
+            raise requests.ConnectionError(str(e))
+    r = requests.post(url,
+                      headers={"x-goog-api-key": key,
+                               "Content-Type": "application/json",
+                               "User-Agent": UA},
+                      json=body, timeout=180)
+    if r.status_code == 200:
+        return 200, r.json(), None, None
+    return r.status_code, None, r.headers.get("Retry-After"), r.text
+
+
+def _gemini_call(model, body):
+    """One generateContent call with patience AND key rotation: a
+    per-minute 429/503 is retried on the same key with backoff
+    (Retry-After honoured); a per-DAY quota 429 (Google's error body
+    names GenerateRequestsPerDayPerProjectPerModel) switches to the
+    next key immediately — each project holds its own 20/day.
+    Transport timeouts get up to 3 retries. Returns the response
+    JSON; raises HTTPError only when every key is spent for the day."""
+    keys = ([None] if os.environ.get("VAULT_MODE") else []) + _GEMINI_KEYS
+    if not keys:
+        raise _gemini_http_error(401)
+    waits = [30, 60, 120]
+    timeout_tries = 0
+    for ki, key in enumerate(keys):
+        label = "vault key" if key is None else f"key {ki + 1}"
+        attempt = 0
+        while True:
+            try:
+                status, payload, ra, detail = _gemini_post_once(
+                    model, body, key)
+            except (requests.Timeout, requests.ConnectionError) as e:
+                timeout_tries += 1
+                if timeout_tries > 3:
+                    raise
+                print(f"Gemini {model} transport error ({e}) — waiting "
+                      f"30s (retry {timeout_tries})", flush=True)
+                time.sleep(30)
+                continue
+            if status == 200:
+                return payload
+            daily = (status == 429 and detail
+                     and "PerDay" in detail)
+            if daily:
+                print(f"Gemini {model}: {label} spent its 20/day — "
+                      f"switching key", flush=True)
+                break
+            if status in (429, 503) and attempt < len(waits):
+                wait = waits[attempt]
+                if ra and str(ra).isdigit():
+                    wait = min(300, max(wait, int(ra)))
+                print(f"Gemini {model} HTTP {status} ({label}) — "
+                      f"waiting {wait}s (attempt {attempt + 1})",
+                      flush=True)
+                time.sleep(wait)
+                attempt += 1
+                continue
+            raise _gemini_http_error(status)
+    raise _gemini_http_error(429)
+
+
+def _parse_numbered(text):
+    """Parse 'N. text' lines into {N: text}; unnumbered lines are
+    appended to the previous number when one is open."""
+    got = {}
+    cur = None
+    for raw in text.splitlines():
+        m = re.match(r"^\s*(\d+)\s*[.):\-]\s*(.*)$", raw)
+        if m:
+            cur = int(m.group(1))
+            got[cur] = m.group(2).strip()
+        elif cur is not None and raw.strip():
+            got[cur] = (got[cur] + " " + raw.strip()).strip()
+    return got
+
+
+def _translate_batch(model, batch, system_text):
+    """One mega-batch call (up to ~100 lines). Returns {idx: my} with
+    idx local to the batch; missing indices get ONE repair call that
+    re-asks only for the missing lines."""
+    user = ("Translate each numbered line. Output ONLY the numbered "
+            "Burmese lines, same numbers, nothing else.\n\n"
+            + "\n".join(f"{j+1}. {s}" for j, s in enumerate(batch)))
+    body = {"system_instruction": {"parts": [{"text": system_text}]},
+            "contents": [{"parts": [{"text": user}]}],
+            "generationConfig": {"temperature": 0.3,
+                                 "maxOutputTokens": 64000}}
+    d = _gemini_call(model, body)
+    text = d["candidates"][0]["content"]["parts"][0]["text"]
+    got = _parse_numbered(text)
+    missing = [j for j in range(len(batch)) if j + 1 not in got
+               or not got[j + 1]]
+    if missing:
+        print(f"Gemini batch: {len(missing)} lines missing, repairing",
+              flush=True)
+        sub = [batch[j] for j in missing]
+        user2 = ("Translate each numbered line. Output ONLY the numbered "
+                 "Burmese lines, same numbers, nothing else.\n\n"
+                 + "\n".join(f"{j+1}. {s}" for j, s in enumerate(sub)))
+        body2 = {"system_instruction": {"parts": [{"text": system_text}]},
+                 "contents": [{"parts": [{"text": user2}]}],
+                 "generationConfig": {"temperature": 0.3,
+                                      "maxOutputTokens": 32000}}
+        d2 = _gemini_call(model, body2)
+        got2 = _parse_numbered(
+            d2["candidates"][0]["content"]["parts"][0]["text"])
+        for k, j in enumerate(missing):
+            if k + 1 in got2 and got2[k + 1]:
+                got[j + 1] = got2[k + 1]
+    return got
+
+
+def gemini_translate(lines, system_text):
+    """Mega-batch translation on the approved model only. The free
+    tier allows ~20 calls/day, so each call carries up to 100 lines
+    (a 1-hour video ≈ 6-7 calls). No silent fallback to a weaker
+    model — quality stays at the approved level or the job fails."""
+    model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+    out = [None] * len(lines)
+    B = 100
+    for i in range(0, len(lines), B):
+        batch = lines[i:i + B]
+        got = _translate_batch(model, batch, system_text)
+        for j in range(len(batch)):
+            out[i + j] = got.get(j + 1)
+        time.sleep(3)
+    if any(v is None or not str(v).strip() for v in out):
+        raise RuntimeError("Gemini returned a wrong line count")
+    return out
+
+
+# ------------------------------------------------------------------ OCR
+def _ocr_init():
+    global _OCR
+    from rapidocr_onnxruntime import RapidOCR
+    _OCR = RapidOCR()
+
+
+def _ocr_one(pair):
+    import numpy as np
+    from PIL import Image
+    i, path = pair
+    img = np.asarray(Image.open(path).convert("RGB"))
+    res, _ = _OCR(img)
+    texts = []
+    if res:
+        for box, txt, conf in res:
+            if conf >= 0.45 and len(txt.strip()) >= 2:
+                yc = sum(p[1] for p in box) / 4
+                xc = sum(p[0] for p in box) / 4
+                texts.append((yc, xc, txt.strip()))
+    texts.sort()
+    return i, " ".join(t[2] for t in texts)
+
+
+def _norm_words(s):
+    return re.sub(r"[^a-z0-9 ]", "", s.lower()).split()
+
+
+def ocr_intervals(video, duration):
+    """ocr_timing.py: RapidOCR over the EN-subtitle band (y .70-.94 of
+    the SOURCE frame) at 2.5 fps, merged into caption intervals."""
+    sw, sh, _ = ffprobe(video)
+    y0, y1 = int(sh * 0.70), int(sh * 0.94)
+    fdir = WORK / "ocrframes"
+    fdir.mkdir(exist_ok=True)
+    for f in glob.glob(str(fdir / "*.png")):
+        os.remove(f)
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
+         "-vf", f"fps=2.5,crop={sw}:{y1-y0}:0:{y0},scale={sw*2}:{(y1-y0)*2}",
+         "-t", str(duration), str(fdir / "f%05d.png")], check=True)
+    frames = sorted(glob.glob(str(fdir / "*.png")))
+    if not frames:
+        return []
+    FPS = 2.5
+    with Pool(4, initializer=_ocr_init) as pool:
+        results = pool.map(_ocr_one, list(enumerate(frames)))
+    samples = [{"t": i / FPS, "text": txt} for i, txt in sorted(results)]
+    intervals, cur = [], None
+    for s in samples:
+        w = _norm_words(s["text"])
+        if not w:
+            if cur:
+                intervals.append(cur)
+                cur = None
+            continue
+        if cur is None:
+            cur = {"start": s["t"], "end": s["t"] + 1 / FPS,
+                   "text": s["text"], "words": w}
+            continue
+        sim = difflib.SequenceMatcher(None, cur["words"], w).ratio()
+        if sim >= 0.7:
+            cur["end"] = s["t"] + 1 / FPS
+            if len(w) > len(cur["words"]):
+                cur["text"], cur["words"] = s["text"], w
+        else:
+            intervals.append(cur)
+            cur = {"start": s["t"], "end": s["t"] + 1 / FPS,
+                   "text": s["text"], "words": w}
+    if cur:
+        intervals.append(cur)
+    return [iv for iv in intervals
+            if iv["end"] - iv["start"] >= 0.35 and len(iv["words"]) >= 2]
+
+
+_STOP = {"and", "the", "a", "an", "of", "to", "is", "it", "on", "in",
+         "my", "me", "he", "she"}
+
+
+def _mnorm(s, keep_stop=False):
+    w = _norm_words(s)
+    return w if keep_stop else [x for x in w if x not in _STOP]
+
+
+def apply_ocr_times(segs, ivs):
+    """map_ocr.py matching: content-word difflib alignment of cues to
+    OCR caption intervals; primary interval + proportional split for
+    shared intervals + pull-back + interpolation + gap-butt.
+    Returns (new_segs, matched_cue_count)."""
+    owords, oiv = [], []
+    for i, iv in enumerate(ivs):
+        for w in _mnorm(iv["text"]):
+            owords.append(w)
+            oiv.append(i)
+    mwords, mcue = [], []
+    for i, s in enumerate(segs):
+        for w in _mnorm(s["en"]):
+            mwords.append(w)
+            mcue.append(i)
+    sm = difflib.SequenceMatcher(None, mwords, owords, autojunk=False)
+    hits = {i: Counter() for i in range(len(segs))}
+    for a, b, n in sm.get_matching_blocks():
+        for k in range(n):
+            hits[mcue[a + k]][oiv[b + k]] += 1
+    matched = {i: c for i, c in hits.items() if c}
+    new = [dict(s) for s in segs]
+    prim = {i: c.most_common(1)[0][0] for i, c in matched.items()}
+    for i, s in enumerate(new):
+        if i in matched:
+            s["start"] = ivs[min(matched[i])]["start"]
+            s["end"] = ivs[max(matched[i])]["end"]
+    groups = defaultdict(list)
+    for i, p in prim.items():
+        groups[p].append(i)
+    for p, idxs in groups.items():
+        if len(idxs) > 1:
+            idxs.sort()
+            iv = ivs[p]
+            total = sum(len(_mnorm(segs[i]["en"], True)) for i in idxs) or 1
+            t = iv["start"]
+            for j, i in enumerate(idxs):
+                share = ((iv["end"] - iv["start"])
+                         * len(_mnorm(segs[i]["en"], True)) / total)
+                if j > 0:
+                    new[i]["start"] = t
+                new[i]["end"] = t + share
+                t += share
+    for i in range(len(new) - 1):
+        if (new[i]["end"] > new[i + 1]["start"] + 0.3
+                and i in matched and (i + 1) in matched):
+            new[i]["end"] = new[i + 1]["start"] - 0.05
+    for i, s in enumerate(new):
+        if i not in matched:
+            prev_end = new[i - 1]["end"] if i > 0 else s["start"]
+            nxt = next((new[j]["start"] for j in range(i + 1, len(new))
+                        if j in matched), s["end"])
+            s["start"] = prev_end + 0.15
+            s["end"] = max(prev_end + 0.8, nxt - 0.15)
+    for i in range(len(new) - 1):
+        gap = new[i + 1]["start"] - new[i]["end"]
+        if 0.3 < gap < 2.0:
+            new[i]["end"] = new[i + 1]["start"] - 0.05
+    for s in new:
+        if s["end"] <= s["start"] + 0.4:
+            s["end"] = s["start"] + 0.4
+        s["start"] = round(s["start"], 2)
+        s["end"] = round(s["end"], 2)
+    return new, len(matched)
+
+
+# --------------------------------------------------------------- render
+def _find_font(candidates):
+    for c in candidates:
+        if "*" in c:
+            hits = sorted(glob.glob(c, recursive=True))
+            if hits:
+                return hits[0]
+        elif os.path.exists(c):
+            return c
+    return None
+
+
+MY_FONT = _find_font([
+    "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Black.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf",
+    "/usr/share/fonts/**/NotoSansMyanmar*.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"])
+LA_FONT = _find_font([
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/**/DejaVuSans-Bold.ttf"]) or MY_FONT
+
+
+def _hex_rgb(h):
+    h = (h or "#ffffff").lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+
+
+def render_pngs(segs, png_dir, video_w, base_font, colour):
+    """prod.render_pngs2: FastMM-style PNG subs, NEVER truncated — the
+    font shrinks until the cue fits 2 lines (more only at floor size)."""
+    from PIL import Image, ImageDraw, ImageFont
+    png_dir = pathlib.Path(png_dir)
+    png_dir.mkdir(parents=True, exist_ok=True)
+    probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    max_w = int(video_w * 0.94)
+
+    def make_fonts(size):
+        kw = {}
+        try:
+            f_my = ImageFont.truetype(MY_FONT, size,
+                                      layout_engine=ImageFont.Layout.RAQM)
+        except Exception:
+            f_my = ImageFont.truetype(MY_FONT, size)
+        f_la = ImageFont.truetype(LA_FONT, size)
+        return f_my, f_la
+
+    def runs(text):
+        parts, cur, cur_la = [], "", None
+        for ch in text:
+            la = ord(ch) < 0x1000
+            if cur_la is None or la == cur_la:
+                cur += ch
+                cur_la = la
+            else:
+                parts.append((cur, cur_la))
+                cur, cur_la = ch, la
+        if cur:
+            parts.append((cur, cur_la))
+        return parts
+
+    made = []
+    for i, s in enumerate(segs):
+        if not s["my"].strip():
+            continue
+        size = base_font
+        while True:
+            f_my, f_la = make_fonts(size)
+            asc_my, _ = f_my.getmetrics()
+            asc_la, _ = f_la.getmetrics()
+            dy_la = asc_my - asc_la
+
+            def line_w(t, _fm=f_my, _fl=f_la):
+                return sum((_fl if la else _fm).getlength(x)
+                           for x, la in runs(t))
+
+            lines, cur = [], ""
+            for wtok in s["my"].split():
+                t = (cur + " " + wtok).strip()
+                if cur and line_w(t) > max_w:
+                    lines.append(cur)
+                    cur = wtok
+                else:
+                    cur = t
+            if cur:
+                lines.append(cur)
+            if len(lines) <= 2 or size <= max(12, int(base_font * 0.55)):
+                break
+            size -= 2
+        stroke = max(4, size // 6)
+        lh = int(size * 1.45)
+        h = lh * len(lines) + stroke * 2 + 8
+        img = Image.new("RGBA", (video_w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        y = stroke + 2
+        for line in lines:
+            x = (video_w - line_w(line)) / 2
+            for t, la in runs(line):
+                f = f_la if la else f_my
+                d.text((x, y + (dy_la if la else 0)), t, font=f,
+                       fill=colour, stroke_width=stroke,
+                       stroke_fill=(0, 0, 0, 255))
+                x += f.getlength(t)
+            y += lh
+        p = png_dir / f"sub_{i:04d}.png"
+        img.save(p)
+        made.append((p, s["start"], s["end"]))
+    return made
+
+
+def render(video, segs, cfg, duration, cb):
+    """prod.render (logo dropped — not in the settings shape): ALWAYS
+    720x1280 centre-crop fill; blur box from settings fractions; subs
+    centred on the blur band; 300s windows + concat."""
+    sw, sh, _ = ffprobe(video)
+    sar = probe_sar(video)
+    nw = max(2, int(sw * sar) // 2 * 2)
+    nh = max(2, sh // 2 * 2)
+    if nw / nh > 9 / 16:
+        ch, cw = nh, int(nh * 9 / 16)
+    else:
+        cw, ch = nw, int(nw * 16 / 9)
+    cx, cy = (nw - cw) // 2, (nh - ch) // 2
+    # Canvas follows the source's REAL size: a small source (VOE's
+    # 405-wide display) gains nothing from a 720-wide canvas — it only
+    # inflates the file. Small source -> FastMM-size 480x854 with a
+    # tight bitrate cap; genuinely HD source -> 720x1280.
+    if nw <= 500:
+        W, H, MAXRATE = 480, 854, "850k"
+    else:
+        W, H, MAXRATE = 720, 1280, "1400k"
+    base_font = max(14, int(H * float(cfg.get("font_size", 3.2)) / 100))
+    colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
+    pngs = render_pngs(segs, WORK / "pngs", W, base_font, colour)
+    blur = bool(cfg.get("blur_enable", True))
+    bx = int(W * float(cfg.get("blur_x", 0.0)))
+    by = int(H * float(cfg.get("blur_y", 0.685)))
+    bw = int(W * float(cfg.get("blur_w", 1.0)))
+    bh = int(H * float(cfg.get("blur_h", 0.175)))
+    band_cy = by + bh // 2 if blur else int(H * 0.90)
+    audio = has_audio(video)
+    WIN = 300.0
+    nwin = max(1, int(duration // WIN) + (1 if duration % WIN > 0.5 else 0))
+    parts = []
+    for wi in range(nwin):
+        w0, w1 = wi * WIN, min(duration, (wi + 1) * WIN)
+        win_pngs = [(p, s - w0, e - w0) for p, s, e in pngs
+                    if e > w0 and s < w1]
+        inputs = ["-ss", str(w0), "-t", str(w1 - w0), "-i", str(video)]
+        for p, _, _ in win_pngs:
+            inputs += ["-i", str(p)]
+        fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
+              ":flags=lanczos,setsar=1,hqdn3d=1.5:1.5:3:3,"
+              f"crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,"
+              "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
+        base = "[v0]"
+        if blur:
+            fc.append(f"{base}split[ba][bb]")
+            fc.append(f"[bb]crop={bw}:{bh}:{bx}:{by},boxblur=20:2[blur]")
+            fc.append(f"[ba][blur]overlay={bx}:{by}[vb]")
+            base = "[vb]"
+        for j, (p, s, e) in enumerate(win_pngs):
+            out = f"[s{j}]"
+            fc.append(f"{base}[{j + 1}:v]overlay=(W-w)/2:{band_cy}-h/2:"
+                      f"enable='between(t,{max(0.0, s):.3f},{e:.3f})'{out}")
+            base = out
+        part = WORK / f"part{wi:03d}.mp4"
+        cmd = (["ffmpeg", "-y", "-loglevel", "error"] + inputs +
+               ["-filter_complex", ";".join(fc), "-map", base])
+        if audio:
+            cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "96k"]
+        cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
+                "-maxrate", MAXRATE,
+                "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
+                "-pix_fmt", "yuv420p", str(part)]
+        subprocess.run(cmd, check=True)
+        parts.append(part)
+        cb((wi + 1) / nwin)
+    out_path = WORK / "output.mp4"
+    if len(parts) == 1:
+        parts[0].replace(out_path)
+    else:
+        lst = WORK / "concat.txt"
+        lst.write_text("".join(f"file '{p.name}'\n" for p in parts),
+                       encoding="utf-8")
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f",
+                        "concat", "-safe", "0", "-i", str(lst),
+                        "-c", "copy", str(out_path)],
+                       check=True, cwd=str(WORK))
+    return out_path
+
+
+# ------------------------------------------------------------------ srt
+def _ts(t):
+    ms = int(round(t * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def build_srt(segs):
+    lines = []
+    for i, s in enumerate(segs, 1):
+        lines += [str(i), f"{_ts(s['start'])} --> {_ts(s['end'])}",
+                  s["my"], ""]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------- upload
+def gh_release(title):
+    hdr = {"Authorization": f"Bearer {GH_TOKEN}",
+           "Accept": "application/vnd.github+json", "User-Agent": UA}
+    r = requests.post(
+        f"https://api.github.com/repos/{GH_REPO}/releases", headers=hdr,
+        json={"tag_name": f"job-{JOB_ID}", "name": title,
+              "body": f"Burmese subtitles — job {JOB_ID}"}, timeout=60)
+    if r.status_code == 422:  # tag exists: reuse the release
+        r = requests.get(
+            f"https://api.github.com/repos/{GH_REPO}/releases/tags/"
+            f"job-{JOB_ID}", headers=hdr, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+
+def upload_asset(release, path, ctype):
+    hdr = {"Authorization": f"Bearer {GH_TOKEN}", "User-Agent": UA,
+           "Content-Type": ctype}
+    url = release["upload_url"].split("{")[0] + f"?name={path.name}"
+    with open(path, "rb") as f:
+        r = requests.post(url, headers=hdr, data=f, timeout=3600)
+    r.raise_for_status()
+    return r.json()["browser_download_url"]
+
+
+def gh_put_job_json(job_path):
+    """Commit job.json into the repo at jobs/<JOB_ID>.json so the
+    Mini App can fetch it from raw.githubusercontent.com — release
+    asset downloads send NO CORS header, so the editor's fetch()
+    of the release copy is blocked by the browser (found
+    2026-12-06: draft existed but the editor could never load its
+    cues). raw.githubusercontent.com sends
+    Access-Control-Allow-Origin: *, so this copy loads. Best
+    effort: any failure is logged and the draft still completes."""
+    try:
+        api = (f"https://api.github.com/repos/{GH_REPO}/contents/"
+               f"jobs/{JOB_ID}.json")
+        body = {"message": f"job {JOB_ID} cues",
+                "content": base64.b64encode(
+                    job_path.read_bytes()).decode()}
+        r = requests.get(api, headers=_gh_hdr(), timeout=60)
+        if r.status_code == 200:
+            body["sha"] = r.json()["sha"]
+        r = requests.put(api, headers=_gh_hdr(), json=body,
+                         timeout=60)
+        r.raise_for_status()
+        print("job.json committed to repo jobs/", flush=True)
+        return True
+    except Exception as e:
+        print("job.json repo commit skipped:", e, flush=True)
+        return False
+
+
+def _gh_hdr():
+    return {"Authorization": f"Bearer {GH_TOKEN}",
+            "Accept": "application/vnd.github+json", "User-Agent": UA}
+
+
+def list_assets(release):
+    r = requests.get(
+        f"https://api.github.com/repos/{GH_REPO}/releases/"
+        f"{release['id']}/assets", headers=_gh_hdr(), timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+
+def delete_asset(asset_id):
+    r = requests.delete(
+        f"https://api.github.com/repos/{GH_REPO}/releases/assets/"
+        f"{asset_id}", headers=_gh_hdr(), timeout=60)
+    r.raise_for_status()
+
+
+def download_asset(asset, dest):
+    hdr = {"Authorization": f"Bearer {GH_TOKEN}", "User-Agent": UA,
+           "Accept": "application/octet-stream"}
+    with requests.get(
+            f"https://api.github.com/repos/{GH_REPO}/releases/assets/"
+            f"{asset['id']}", headers=hdr, stream=True,
+            timeout=3600) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    return dest
+
+
+# ----------------------------------------------------------------- main
+def build_caption_cues(data, ivs):
+    """Build cues from the source's own burned-in caption intervals
+    — the FastMM-style clause sync. (The old sentence-cue path let
+    one long cue span 2-3 caption changes, so the Burmese line sat
+    on screen for words not yet spoken — his 2026-12-06 complaint
+    "စကားပြောနဲ့ စာတန်း ကွက်တိ မကျ".)
+
+    v2 (2026-12-06 evening, his "နည်းနည်း လွဲသေး + စကားလုံး
+    ပျောက်ကျ" on the first caption-cue draft; measured on that
+    video: 6/111 words fell in caption gaps and were dropped, cue
+    starts sat up to 0.76 s early / 0.66 s late vs the first word):
+    - EVERY ASR word goes to exactly ONE interval: the nearest one
+      whose [start-1.0, end+0.3] window holds the word's midpoint
+      (captions lag the voice by ~0.5-0.8 s, so words spoken just
+      before their caption appears still belong to it).
+    - Cue start/end are refined to the actual first/last word
+      (start = first word's start, end = last word's end + 0.4 s,
+      never past the caption end or the next cue's start), so a
+      cue neither leads nor trails the voice.
+    - Words far from any caption (e.g. a murmur in a silent intro)
+      cluster into their own word-timed cues — nothing spoken is
+      dropped. An interval with no words keeps its OCR text."""
+    # v3.2: annotate each word with its ASR segment index by
+    # token counting over the words in EMISSION order (whisper
+    # emits words grouped per segment). This must happen BEFORE
+    # any start-time sort: at interruptions a later segment's
+    # first word can start earlier than the previous segment's
+    # last word, and sorting first would swap their ownership.
+    # Word timestamps OVERLAP there too, so time windows miss
+    # segment breaks — ownership does not.
+    _all = [w for w in data.get("words", []) if w["word"].strip()]
+    _segs = data.get("segments", [])
+    _counts = [len(s["text"].split()) for s in _segs]
+    if _counts and sum(_counts) == len(_all):
+        _i = 0
+        for _si, _n in enumerate(_counts):
+            for _ in range(_n):
+                _all[_i]["seg"] = _si
+                _i += 1
+    words = sorted(_all, key=lambda w: w["start"])
+    buckets = [[] for _ in ivs]
+    stray = []
+    for w in words:
+        mid = (w["start"] + w["end"]) / 2
+        best, best_d = None, None
+        for i, iv in enumerate(ivs):
+            if iv["start"] - 1.0 <= mid <= iv["end"] + 0.3:
+                d = max(iv["start"] - mid, 0.0, mid - iv["end"])
+                if best_d is None or d < best_d:
+                    best, best_d = i, d
+        if best is None:
+            stray.append(w)
+        else:
+            buckets[best].append(w)
+    # raw cues keep their word lists: {"words": [...]} or {"ocr": str}
+    raw = []
+    for iv, ws in zip(ivs, buckets):
+        if ws:
+            raw.append({"start": ws[0]["start"],
+                        "end": min(iv["end"], ws[-1]["end"] + 0.4),
+                        "words": ws})
+        else:
+            raw.append({"start": iv["start"], "end": iv["end"],
+                        "ocr": iv["text"]})
+    # stray words -> their own cues, clustered at gaps > 1.2 s
+    cluster = []
+    for w in stray + [None]:
+        if w is not None and (not cluster
+                              or w["start"] - cluster[-1]["end"] <= 1.2):
+            cluster.append(w)
+            continue
+        if cluster:
+            raw.append({"start": cluster[0]["start"],
+                        "end": cluster[-1]["end"] + 0.3,
+                        "words": list(cluster)})
+        cluster = [w] if w is not None else []
+    raw.sort(key=lambda c: c["start"])
+    # v3 SPLIT (his 2026-12-07 note: two speakers merged in one cue
+    # is not OK): inside a word-cue, split where a sentence ends
+    # (. ? !) and a real pause (>= 0.3 s) follows, both sides >= 2
+    # words — the classic "…my brother!" / "Shut up, both of you!"
+    # speaker change inside a single caption block.
+    seg_ends = sorted(s["end"] for s in data.get("segments", []))
+    split = []
+    for c in raw:
+        ws = c.get("words")
+        if not ws:
+            split.append(c)
+            continue
+        # overlapping speakers interleave by start time ("We'll"
+        # starts before "Two..." ends) — restore utterance order
+        # by segment ownership before looking for cut points
+        if all(w.get("seg") is not None for w in ws):
+            ws = sorted(ws, key=lambda w: (w["seg"], w["start"]))
+        cuts = [0]
+        for k in range(1, len(ws)):
+            gap = ws[k]["start"] - ws[k - 1]["end"]
+            left = ws[cuts[-1]:k]
+            # an interruption has NO pause (words can even overlap)
+            # — but whisper still breaks its segment there, so a
+            # segment end between the two words is the second signal
+            seg_break = any(ws[k - 1]["end"] - 0.2 <= e
+                            <= ws[k]["start"] + 0.2 for e in seg_ends)
+            own_break = (ws[k - 1].get("seg") is not None
+                         and ws[k].get("seg") is not None
+                         and ws[k - 1]["seg"] != ws[k]["seg"])
+            seg_break = seg_break or own_break
+            prev = ws[k - 1]["word"].strip()
+            # a segment break is a strong enough signal on its
+            # own (the sentence may have started in the previous
+            # caption, leaving a 1-word left side like "brother!")
+            if (((gap >= 0.3 and len(left) >= 2)
+                    or (seg_break and len(left) >= 1))
+                    and len(ws) - k >= 2
+                    and re.search(r"[.!?…]$", prev)):
+                cuts.append(k)
+            # v3.2: an interrupting chorus can start before the
+            # first speaker even finishes ("Two," / "We'll take
+            # option two!") — no sentence punctuation, overlapping
+            # words; the segment ownership change plus a short
+            # finished fragment on the left is the only signal
+            elif (own_break and len(left) <= 2
+                    and len(ws) - k >= 3
+                    and re.search(r"[,.…!?]$", prev)):
+                cuts.append(k)
+        cuts.append(len(ws))
+        for a, b in zip(cuts, cuts[1:]):
+            part = ws[a:b]
+            # a lone function word split off on its own is ASR
+            # bleed from the neighbouring line ("...find The |
+            # out?" — the "The" belongs to the next sentence and
+            # only poisons the translation); drop it
+            _FUNC = {"the", "a", "an", "and", "but", "or", "of",
+                     "to", "in", "on", "at"}
+
+            def _fw(w):
+                return (w["word"].strip().lower().strip(".,!?…")
+                        in _FUNC)
+            if len(part) == 1 and _fw(part[0]):
+                continue
+            # same bleed glued to an edge: a function word from a
+            # DIFFERENT segment than its neighbour in the cue
+            while (len(part) > 1 and _fw(part[-1])
+                    and part[-1].get("seg") is not None
+                    and part[-1]["seg"] != part[-2].get("seg")):
+                part = part[:-1]
+            while (len(part) > 1 and _fw(part[0])
+                    and part[0].get("seg") is not None
+                    and part[0]["seg"] != part[1].get("seg")):
+                part = part[1:]
+            if not part:
+                continue
+            split.append({"start": part[0]["start"],
+                          "end": min(c["end"], part[-1]["end"] + 0.4),
+                          "words": part})
+    # v3 DROP junk OCR-fallback cues (on-screen logos / end-cards
+    # OCR reads during silent stretches — "canei Say something.",
+    # "Sey cometing... ko"): keep one only if an ASR segment
+    # overlaps it >= 30% (real speech energy there), and drop
+    # near-duplicate neighbours (OCR flicker of one static text).
+    segs_asr = data.get("segments", [])
+
+    def seg_overlap(c):
+        best = 0.0
+        for s in segs_asr:
+            ov = min(c["end"], s["end"]) - max(c["start"], s["start"])
+            best = max(best, ov / max(0.01, c["end"] - c["start"]))
+        return best
+
+    def norm(t):
+        return re.sub(r"[^a-z0-9 ]", "",
+                      re.sub(r"\s+", " ", t.lower())).strip()
+
+    kept = []
+    for c in split:
+        if "ocr" in c:
+            if seg_overlap(c) < 0.3:
+                continue
+            # the overlapping speech must share a real word with
+            # the caption text — an end-card logo ("Sey something
+            # xo") under an unrelated "Oh" segment shares none
+            ocr_words = {w for w in norm(c["ocr"]).split()
+                         if len(w) >= 3}
+            seg_words = set()
+            for s in segs_asr:
+                if (min(c["end"], s["end"])
+                        - max(c["start"], s["start"])) > 0:
+                    seg_words |= {w for w in norm(s["text"]).split()
+                                  if len(w) >= 3}
+            if ocr_words and not (ocr_words & seg_words):
+                continue
+            dup = False
+            for k in kept[-2:]:
+                if "ocr" in k and abs(k["start"] - c["start"]) < 3.0:
+                    a, b = norm(k["ocr"]), norm(c["ocr"])
+                    if a and b and difflib.SequenceMatcher(
+                            None, a, b).ratio() >= 0.7:
+                        dup = True
+            if dup:
+                continue
+        kept.append(c)
+    cues = []
+    for c in kept:
+        if "words" in c:
+            en = " ".join(w["word"].strip() for w in c["words"])
+        else:
+            en = c["ocr"]
+        en = re.sub(r"\s+", " ", en).strip()
+        if en:
+            cues.append({"start": c["start"],
+                         "end": max(c["end"], c["start"] + 0.5),
+                         "text": en, "ocr": "ocr" in c})
+    # v3 MERGE word-fragments (karaoke-style captions flicker one
+    # word at a time — "If you boys / don't / come, I'll / be so /
+    # sad." became 5 cues): join neighbours when the gap is tiny,
+    # the left cue ends mid-sentence, and either side is short.
+    merged = []
+    for c in cues:
+        if merged:
+            p = merged[-1]
+            if (not p.get("ocr") and not c.get("ocr")
+                    and c["start"] - p["end"] <= 0.3
+                    and not re.search(r"[.!?…]$", p["text"])
+                    and (len(p["text"].split()) <= 5
+                         or len(c["text"].split()) <= 2)):
+                p["text"] += " " + c["text"]
+                p["end"] = c["end"]
+                continue
+        merged.append(dict(c))
+    cues = merged
+    # clamp overlaps: a cue may not start before the previous ends
+    prev_end = 0.0
+    for c in cues:
+        if c["start"] < prev_end:
+            c["start"] = prev_end
+        if c["end"] < c["start"] + 0.4:
+            c["end"] = c["start"] + 0.4
+        prev_end = c["end"]
+    return cues
+
+
+def main_draft():
+    if not SRC_URL or not CHAT_ID:
+        print("SRC_URL and CHAT_ID are required", flush=True)
+        sys.exit(2)
+    cfg = load_settings()
+    try:
+        video, title = resolve_and_download(SRC_URL, WORK)
+    except Exception as e:
+        fail("ဒေါင်းလုပ်", e)
+    PROG.update(5, "ဒေါင်းလုပ် ပြီးပြီ")
+    _, _, full_dur = ffprobe(video)
+    duration = 60.0 if cfg.get("sample") else full_dur
+    duration = min(duration, full_dur)
+    wav = WORK / "audio.wav"
+    try:
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
+               "-vn", "-ar", "16000", "-ac", "1"]
+        if cfg.get("sample"):
+            cmd += ["-t", "60"]
+        cmd += [str(wav)]
+        subprocess.run(cmd, check=True)
+        data = transcribe(wav, duration,
+                          lambda f: PROG.update(10 + 25 * f,
+                                                "အသံ မှတ်သားနေတယ်"))
+    except Exception as e:
+        fail("အသံ မှတ်သား (ASR)", e)
+    PROG.update(35, "အသံ မှတ်သားပြီး")
+    PROG.update(40, "အချိန် ညှိနေတယ်")
+    ivs = []
+    try:
+        ivs = ocr_intervals(video, duration)
+    except Exception as e:
+        print("OCR intervals skipped:", e, flush=True)
+    system_text = SYSTEM6
+    if cfg.get("glossary"):
+        system_text += ("\nGlossary — always keep these names/places "
+                        "in English letters: " + str(cfg["glossary"]))
+    PROG.update(50, "ဘာသာပြန်နေတယ်")
+    try:
+        if len(ivs) >= 3:
+            cues = build_caption_cues(data, ivs)
+            print(f"caption cues: {len(cues)} from {len(ivs)} "
+                  "intervals", flush=True)
+        else:
+            cues = build_cues(data)
+            print(f"sentence cues: {len(cues)} (OCR intervals: "
+                  f"{len(ivs)})", flush=True)
+        mys = gemini_translate([c["text"] for c in cues], system_text)
+        segs = [{"start": c["start"], "end": c["end"], "en": c["text"],
+                 "my": clean_my(m)} for c, m in zip(cues, mys)]
+    except Exception as e:
+        fail("ဘာသာပြန်", e)
+    PROG.update(70, "ဘာသာပြန်ပြီး")
+    job_path = WORK / "job.json"
+    job_path.write_text(json.dumps(
+        {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
+         "duration": duration, "sample": bool(cfg.get("sample")),
+         "segs": segs}, ensure_ascii=False), encoding="utf-8")
+    PROG.update(80, "Preview ဖန်တီးနေတယ်")
+    preview = WORK / "preview.mp4"
+    try:
+        make_preview(video, preview, duration)
+    except Exception as e:
+        fail("Preview ဖန်တီး", e)
+    PROG.update(90, "တင်နေတယ်")
+    if os.environ.get("SKIP_UPLOAD"):
+        print(f"SKIP_UPLOAD: local draft at {WORK} "
+              f"(preview={preview}, job={job_path})", flush=True)
+        print("DRAFT DONE local", flush=True)
+        return
+    try:
+        rel = gh_release(title)
+        upload_asset(rel, video, "video/mp4")
+        preview_url = upload_asset(rel, preview, "video/mp4")
+        upload_asset(rel, job_path, "application/json")
+        gh_put_job_json(job_path)
+        publish_job_telegraph(job_path)
+    except Exception as e:
+        fail("GitHub သို့ တင်", e)
+    PROG.update(98, "တင်ပြီးပြီ")
+    telegraph_upsert_status({"title": title, "stage": "draft",
+                             "pct": 100, "preview": preview_url,
+                             "result": None, "chat_id": CHAT_ID})
+    done_text = "Draft ရပြီ ✓ App မှာ ဖွင့်ပြီး ပြင်လို့ရပြီ"
+    if PROG.mid:
+        tg("editMessageText", chat_id=CHAT_ID, message_id=PROG.mid,
+           text=done_text)
+    else:
+        tg("sendMessage", chat_id=CHAT_ID, text=done_text)
+    print("DRAFT DONE", preview_url, flush=True)
+
+
+def main_render():
+    if not (TELEGRAPH_TOKEN and EXPORTS_PATH):
+        print("TELEGRAPH_TOKEN and EXPORTS_PATH are required in "
+              "render mode", flush=True)
+        sys.exit(2)
+    entries = _telegraph_read(EXPORTS_PATH)
+    entry = next((e for e in entries
+                  if isinstance(e, dict)
+                  and str(e.get("job_id")) == str(JOB_ID)), None)
+    if entry is None:
+        print(f"no export ticket for job {JOB_ID}", flush=True)
+        sys.exit(2)
+    segs = []
+    for s in entry.get("segs") or []:
+        segs.append({"start": float(s.get("start", 0)),
+                     "end": float(s.get("end", 0)),
+                     "en": s.get("en", ""), "my": s.get("my", "")})
+    cfg = dict(DEFAULT_CFG)
+    if isinstance(entry.get("settings"), dict):
+        cfg.update(entry["settings"])
+    title = str(entry.get("title") or JOB_ID)
+    PROG.update(10, "Source ဆွဲနေတယ်")
+    try:
+        rel = gh_release(title)
+        assets = list_assets(rel)
+    except Exception as e:
+        fail("GitHub release", e)
+    src_asset = next((a for a in assets
+                      if a["name"].startswith("source")), None)
+    if src_asset is None:
+        fail("Source ရှာ", "no source* asset in the release")
+    video = WORK / src_asset["name"]
+    try:
+        download_asset(src_asset, video)
+    except Exception as e:
+        fail("Source ဒေါင်းလုပ်", e)
+    _, _, full_dur = ffprobe(video)
+    duration = full_dur
+    job_asset = next((a for a in assets if a["name"] == "job.json"),
+                     None)
+    if job_asset is not None:
+        try:
+            jp = download_asset(job_asset, WORK / "job_in.json")
+            jd = json.loads(pathlib.Path(jp).read_text(encoding="utf-8"))
+            if jd.get("title"):
+                title = str(jd["title"])
+            if jd.get("duration"):
+                duration = min(full_dur, float(jd["duration"]))
+        except Exception as e:
+            print("job.json read skipped:", e, flush=True)
+    if segs:
+        duration = min(duration, max(s["end"] for s in segs) + 0.5)
+    srt_path = WORK / "subtitles.srt"
+    srt_path.write_text(build_srt(segs), encoding="utf-8")
+    try:
+        out = render(video, segs, cfg, duration,
+                     lambda f: PROG.update(20 + 70 * f,
+                                           "ဗီဒီယို ဖန်တီးနေတယ်"))
+    except Exception as e:
+        fail("ဗီဒီယို ဖန်တီး (render)", e)
+    PROG.update(95, "တင်နေတယ်")
+    try:
+        for a in list_assets(rel):
+            if a["name"] in ("output.mp4", "subtitles.srt"):
+                delete_asset(a["id"])
+        video_url = upload_asset(rel, out, "video/mp4")
+        upload_asset(rel, srt_path, "application/x-subrip")
+    except Exception as e:
+        fail("GitHub သို့ တင်", e)
+    fields = {"title": title, "stage": "done", "pct": 100,
+              "result": video_url}
+    if CHAT_ID:
+        fields["chat_id"] = CHAT_ID
+    telegraph_upsert_status(fields)
+    PROG.update(100, "ပြီးပါပြီ ✓")
+    if CHAT_ID:
+        tg("sendMessage", chat_id=CHAT_ID,
+           text=f"ပြီးပြီ ✓ Download: {video_url}")
+    print("RENDER DONE", video_url, flush=True)
+
+
+def main():
+    if MODE == "render":
+        main_render()
+    else:
+        main_draft()
+
+
+if __name__ == "__main__":
+    main()
