@@ -1,0 +1,41 @@
+name: watch
+
+on:
+  workflow_dispatch
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install requests
+        run: pip install requests
+      - name: Restore watcher state (offset + setup flag)
+        uses: actions/cache@v4
+        with:
+          path: state
+          key: watch-state-${{ github.run_id }}
+          restore-keys: |
+            watch-state-
+      - name: Watch one pass, then self-chain
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
+          STATUS_PATH: ${{ vars.STATUS_PATH }}
+          EXPORTS_PATH: ${{ vars.EXPORTS_PATH }}
+          JOBS_PATH: ${{ vars.JOBS_PATH }}
+        run: python watcher.py

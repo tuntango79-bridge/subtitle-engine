@@ -1,0 +1,62 @@
+name: process
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_url:
+        required: false
+        default: ""
+        type: string
+      chat_id:
+        required: false
+        default: ""
+        type: string
+      message_id:
+        required: false
+        default: ""
+        type: string
+      job_id:
+        required: false
+        default: ""
+        type: string
+      mode:
+        required: false
+        default: "draft"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg + fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core fonts-dejavu-core
+          sudo apt-get install -y fonts-noto-extra || true
+      - name: Install Python deps
+        run: pip install -r requirements.txt
+      - name: Run subtitle engine
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SETTINGS_URL: ${{ vars.SETTINGS_URL }}
+          SRC_URL: ${{ inputs.src_url }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          MESSAGE_ID: ${{ inputs.message_id }}
+          JOB_ID: ${{ inputs.job_id }}
+          MODE: ${{ inputs.mode }}
+          TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
+          STATUS_PATH: ${{ vars.STATUS_PATH }}
+          EXPORTS_PATH: ${{ vars.EXPORTS_PATH }}
+        run: python engine.py
