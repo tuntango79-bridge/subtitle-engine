@@ -1787,6 +1787,115 @@ def main_draft():
     print("DRAFT DONE", preview_url, flush=True)
 
 
+def deliver_video_file(path):
+    """Send a finished video to CHAT_ID as ONE Telegram file through
+    a LOCAL Bot API server (2 GB limit) instead of the cloud Bot API
+    (50 MB). Needs the TG_API_ID / TG_API_HASH secrets and docker on
+    the runner. The local server container is started FIRST (idle);
+    only then is the bot logged out of the cloud API, and it is
+    logged back in via the local server's logOut in the finally —
+    the watcher tolerates the gap because its self-chain dispatch
+    runs in a finally block. Returns True only when Telegram
+    confirmed the send."""
+    api_id = os.environ.get("TG_API_ID", "")
+    api_hash = os.environ.get("TG_API_HASH", "")
+    if not (api_id and api_hash and BOT_TOKEN and CHAT_ID):
+        print("local delivery: missing api credentials", flush=True)
+        return False
+    path = pathlib.Path(path)
+    local = f"http://127.0.0.1:8081/bot{BOT_TOKEN}"
+    started = False
+    logged_out = False
+    try:
+        subprocess.run(["docker", "rm", "-f", "tgapi"],
+                       capture_output=True)
+        subprocess.run(
+            ["docker", "run", "-d", "--name", "tgapi",
+             "-p", "8081:8081",
+             "-v", f"{path.parent}:/work",
+             "-e", f"TELEGRAM_API_ID={api_id}",
+             "-e", f"TELEGRAM_API_HASH={api_hash}",
+             "-e", "TELEGRAM_LOCAL=1",
+             "aiogram/telegram-bot-api:latest"],
+            check=True, capture_output=True, text=True)
+        started = True
+        up = False
+        for _ in range(30):
+            try:
+                requests.get(f"{local}/getMe", timeout=5)
+                up = True
+                break
+            except Exception:
+                time.sleep(2)
+        if not up:
+            print("local delivery: server did not come up",
+                  flush=True)
+            return False
+        r = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/logOut",
+            timeout=60)
+        print("cloud logOut:", r.status_code, flush=True)
+        logged_out = True
+        ok = False
+        for _ in range(30):
+            try:
+                g = requests.get(f"{local}/getMe", timeout=10)
+                if g.json().get("ok"):
+                    ok = True
+                    break
+            except Exception:
+                pass
+            time.sleep(2)
+        if not ok:
+            print("local delivery: bot not live on local server",
+                  flush=True)
+            return False
+        r = requests.post(
+            f"{local}/sendVideo",
+            data={"chat_id": str(CHAT_ID),
+                  "supports_streaming": "true",
+                  "video": f"file:///work/{path.name}",
+                  "caption": "ပြီးပြီ ✓"},
+            timeout=3600)
+        res = r.json()
+        print("local sendVideo ok:", res.get("ok"), flush=True)
+        return bool(res.get("ok"))
+    except Exception as e:
+        print("local delivery error:", e, flush=True)
+        return False
+    finally:
+        if started:
+            try:
+                requests.post(f"{local}/logOut", timeout=30)
+                print("local logOut done (cloud restored)",
+                      flush=True)
+            except Exception as e:
+                print("local logOut failed:", e, flush=True)
+            subprocess.run(["docker", "rm", "-f", "tgapi"],
+                           capture_output=True)
+
+
+def main_deliver_test():
+    """MODE=deliver_test: fetch the sample output from this job's
+    release and send it to CHAT_ID via deliver_video_file()."""
+    if not CHAT_ID:
+        print("CHAT_ID required", flush=True)
+        sys.exit(2)
+    rel = gh_release(JOB_ID)
+    asset = next((a for a in list_assets(rel)
+                  if a["name"] == "output.mp4"), None)
+    if asset is None:
+        print("no output.mp4 in release", flush=True)
+        sys.exit(2)
+    dest = download_asset(asset, WORK / "output.mp4")
+    ok = deliver_video_file(dest)
+    print("DELIVER TEST:", "OK" if ok else "FAILED", flush=True)
+    if CHAT_ID:
+        tg("sendMessage", chat_id=CHAT_ID,
+           text=("စမ်းသပ်: bot က video ဖိုင် တန်း ပို့တာ "
+                 + ("အောင်တယ် ✓" if ok else "မအောင်ဘူး ✗")))
+
+
 def main_render():
     if not (TELEGRAPH_TOKEN and EXPORTS_PATH):
         print("TELEGRAPH_TOKEN and EXPORTS_PATH are required in "
@@ -1861,16 +1970,28 @@ def main_render():
     if CHAT_ID:
         fields["chat_id"] = CHAT_ID
     telegraph_upsert_status(fields)
+    delivered = False
+    try:
+        delivered = deliver_video_file(out)
+    except Exception as e:
+        print("local delivery failed:", e, flush=True)
     PROG.update(100, "ပြီးပါပြီ ✓")
     if CHAT_ID:
-        tg("sendMessage", chat_id=CHAT_ID,
-           text=f"ပြီးပြီ ✓ Download: {video_url}")
+        if delivered:
+            tg("sendMessage", chat_id=CHAT_ID,
+               text="ပြီးပြီ ✓ Video ကို ဒီ chat ထဲ ဖိုင် အနေနဲ့ "
+                    "ပို့ထားတယ်")
+        else:
+            tg("sendMessage", chat_id=CHAT_ID,
+               text=f"ပြီးပြီ ✓ Download: {video_url}")
     print("RENDER DONE", video_url, flush=True)
 
 
 def main():
     if MODE == "render":
         main_render()
+    elif MODE == "deliver_test":
+        main_deliver_test()
     else:
         main_draft()
 
