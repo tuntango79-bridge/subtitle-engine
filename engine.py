@@ -772,7 +772,7 @@ def _gemini_post_once(model, body, key):
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler(urllib.request.getproxies()))
         try:
-            with opener.open(req, timeout=180) as r:
+            with opener.open(req, timeout=600) as r:
                 return 200, read_json_response(r), None, None
         except urllib.error.HTTPError as e:
             try:
@@ -786,7 +786,7 @@ def _gemini_post_once(model, body, key):
                       headers={"x-goog-api-key": key,
                                "Content-Type": "application/json",
                                "User-Agent": UA},
-                      json=body, timeout=180)
+                      json=body, timeout=600)
     if r.status_code == 200:
         return 200, r.json(), None, None
     return r.status_code, None, r.headers.get("Retry-After"), r.text
@@ -804,8 +804,8 @@ def _gemini_call(model, body):
     if not keys:
         raise _gemini_http_error(401)
     waits = [30, 60, 120]
-    timeout_tries = 0
     for ki, key in enumerate(keys):
+                  timeout_tries = 0
         label = "vault key" if key is None else f"key {ki + 1}"
         attempt = 0
         while True:
@@ -814,7 +814,7 @@ def _gemini_call(model, body):
                     model, body, key)
             except (requests.Timeout, requests.ConnectionError) as e:
                 timeout_tries += 1
-                if timeout_tries > 3:
+                if timeout_tries > 10:
                     raise
                 print(f"Gemini {model} transport error ({e}) — waiting "
                       f"30s (retry {timeout_tries})", flush=True)
@@ -900,7 +900,7 @@ def gemini_translate(lines, system_text):
     model — quality stays at the approved level or the job fails."""
     model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
     out = [None] * len(lines)
-    B = 100
+    B = 50
     for i in range(0, len(lines), B):
         batch = lines[i:i + B]
         got = _translate_batch(model, batch, system_text)
