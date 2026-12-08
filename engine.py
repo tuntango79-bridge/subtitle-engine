@@ -1802,7 +1802,7 @@ def deliver_video_file(path):
     if not (api_id and api_hash and BOT_TOKEN and CHAT_ID):
         print("local delivery: missing api credentials", flush=True)
         return False
-    path = pathlib.Path(path)
+    path = pathlib.Path(path).resolve()
     local = f"http://127.0.0.1:8081/bot{BOT_TOKEN}"
     started = False
     logged_out = False
@@ -1859,6 +1859,25 @@ def deliver_video_file(path):
             timeout=3600)
         res = r.json()
         print("local sendVideo ok:", res.get("ok"), flush=True)
+        if not res.get("ok"):
+            print("local sendVideo response:", str(res)[:500],
+                  flush=True)
+            # Fallback: multipart upload through the local server
+            # (the 50 MB cap is a cloud-API limit, not a local one).
+            with open(path, "rb") as f:
+                r = requests.post(
+                    f"{local}/sendVideo",
+                    data={"chat_id": str(CHAT_ID),
+                          "supports_streaming": "true",
+                          "caption": "ပြီးပြီ ✓"},
+                    files={"video": (path.name, f, "video/mp4")},
+                    timeout=3600)
+            res = r.json()
+            print("local sendVideo (upload) ok:", res.get("ok"),
+                  flush=True)
+            if not res.get("ok"):
+                print("local sendVideo (upload) response:",
+                      str(res)[:500], flush=True)
         return bool(res.get("ok"))
     except Exception as e:
         print("local delivery error:", e, flush=True)
