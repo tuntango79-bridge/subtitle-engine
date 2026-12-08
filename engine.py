@@ -1263,6 +1263,7 @@ def render(video, segs, cfg, duration, cb):
                 "-maxrate", MAXRATE,
                 "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
                 "-pix_fmt", "yuv420p", str(part)]
+        print(f"render window {wi + 1}/{nwin}", flush=True)
         subprocess.run(cmd, check=True)
         parts.append(part)
         cb((wi + 1) / nwin)
@@ -1273,10 +1274,14 @@ def render(video, segs, cfg, duration, cb):
         lst = WORK / "concat.txt"
         lst.write_text("".join(f"file '{p.name}'\n" for p in parts),
                        encoding="utf-8")
+        # WORK is a relative path ("job"): absolute args, no cwd —
+        # relative args + cwd="job" made ffmpeg look for
+        # job/job/concat.txt and die after the whole render (run #74).
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f",
-                        "concat", "-safe", "0", "-i", str(lst),
-                        "-c", "copy", str(out_path)],
-                       check=True, cwd=str(WORK))
+                        "concat", "-safe", "0", "-i",
+                        str(lst.resolve()),
+                        "-c", "copy", str(out_path.resolve())],
+                       check=True)
     return out_path
 
 
