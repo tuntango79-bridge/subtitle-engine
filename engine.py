@@ -720,8 +720,9 @@ def clean_my(t):
     return re.sub(r"\s+", " ", t).strip()
 
 
-_GEMINI_MODELS = ["gemini-3-flash-preview", "gemini-3.1-flash-lite"]
+_GEMINI_MODELS = ["gemini-3.5-flash", "gemini-3-flash-preview"]
 _GEMINI_MODEL_IDX = [0]  # sticks to the fallback once the primary is capped
+_SPENT_KEYS = set()  # key indexes whose DAILY quota is gone (this run)
 
 
 def _gemini_http_error(status):
@@ -805,6 +806,8 @@ def _gemini_call(model, body):
         raise _gemini_http_error(401)
     waits = [30, 60, 120]
     for ki, key in enumerate(keys):
+        if ki in _SPENT_KEYS:
+            continue
         timeout_tries = 0
         label = "vault key" if key is None else f"key {ki + 1}"
         attempt = 0
@@ -825,6 +828,7 @@ def _gemini_call(model, body):
             daily = (status == 429 and detail
                      and "PerDay" in detail)
             if daily:
+                _SPENT_KEYS.add(ki)
                 print(f"Gemini {model}: {label} spent its 20/day — "
                       f"switching key", flush=True)
                 break
@@ -893,19 +897,41 @@ def _translate_batch(model, batch, system_text):
     return got
 
 
-def gemini_translate(lines, system_text):
-    """Mega-batch translation on the approved model only. The free
-    tier allows ~20 calls/day, so each call carries up to 100 lines
-    (a 1-hour video ≈ 6-7 calls). No silent fallback to a weaker
-    model — quality stays at the approved level or the job fails."""
+def gemini_translate(lines, system_text, ckpt_rel=None):
+    """Mega-batch translation on the approved model family only. The
+    free tier allows ~20 calls/day per model per project, so each
+    call carries 50 lines. No silent fallback to a weaker model —
+    quality stays at the approved level or the job fails. When
+    ckpt_rel is given, finished batches are checkpointed to the job
+    release after every batch, and a resumed run skips the batches
+    already done instead of paying for them twice."""
     model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
     out = [None] * len(lines)
+    done = {}
+    if ckpt_rel is not None:
+        prog = _ckpt_download(ckpt_rel, "trans-progress.json")
+        if prog and isinstance(prog.get("done"), dict):
+            done = {int(k): v for k, v in prog["done"].items()
+                    if v and str(v).strip()}
+            for idx, v in done.items():
+                if 0 <= idx < len(out):
+                    out[idx] = v
+            print(f"translation checkpoint: {len(done)} lines "
+                  f"already done", flush=True)
     B = 50
     for i in range(0, len(lines), B):
         batch = lines[i:i + B]
+        if all(out[i + j] is not None for j in range(len(batch))):
+            continue
         got = _translate_batch(model, batch, system_text)
         for j in range(len(batch)):
             out[i + j] = got.get(j + 1)
+            if out[i + j]:
+                done[i + j] = out[i + j]
+        if ckpt_rel is not None:
+            _ckpt_upload(ckpt_rel, "trans-progress.json",
+                         {"done": {str(k): v
+                                   for k, v in done.items()}})
         time.sleep(3)
     if any(v is None or not str(v).strip() for v in out):
         raise RuntimeError("Gemini returned a wrong line count")
@@ -1359,6 +1385,48 @@ def download_asset(asset, dest):
     return dest
 
 
+# ------------------------------------------------------- checkpoints
+def _ckpt_release():
+    """Get or create this job's GitHub release for checkpoint assets.
+    Best effort: returns None when GitHub is unreachable — a missing
+    checkpoint must never kill a job."""
+    try:
+        return gh_release(JOB_ID)
+    except Exception as e:
+        print("checkpoint release unavailable:", e, flush=True)
+        return None
+
+
+def _ckpt_upload(rel, name, obj):
+    """Upload obj as JSON asset `name` on the release, replacing any
+    older asset of the same name. Best effort."""
+    try:
+        p = WORK / name
+        p.write_text(json.dumps(obj, ensure_ascii=False),
+                     encoding="utf-8")
+        for a in list_assets(rel):
+            if a["name"] == name:
+                delete_asset(a["id"])
+        upload_asset(rel, p, "application/json")
+        return True
+    except Exception as e:
+        print("checkpoint upload skipped:", e, flush=True)
+        return False
+
+
+def _ckpt_download(rel, name):
+    """Return the parsed JSON of checkpoint asset `name`, or None."""
+    try:
+        for a in list_assets(rel):
+            if a["name"] == name:
+                dest = WORK / name
+                download_asset(a, dest)
+                return json.loads(dest.read_text(encoding="utf-8"))
+    except Exception as e:
+        print("checkpoint download skipped:", e, flush=True)
+    return None
+
+
 # ----------------------------------------------------------------- main
 def build_caption_cues(data, ivs):
     """Build cues from the source's own burned-in caption intervals
@@ -1606,6 +1674,19 @@ def main_draft():
         print("SRC_URL and CHAT_ID are required", flush=True)
         sys.exit(2)
     cfg = load_settings()
+    ckpt_rel = None
+    ckpt = None
+    if not os.environ.get("SKIP_UPLOAD"):
+        ckpt_rel = _ckpt_release()
+        if ckpt_rel is not None:
+            cand = _ckpt_download(ckpt_rel, "cues.json")
+            if (cand and cand.get("src_url") == SRC_URL
+                    and cand.get("cues")):
+                ckpt = cand
+    resumed = ckpt is not None
+    if resumed:
+        print(f"checkpoint found: resuming with {len(ckpt['cues'])} "
+              f"cues — ASR/OCR skipped", flush=True)
     try:
         video, title = resolve_and_download(SRC_URL, WORK)
     except Exception as e:
@@ -1614,33 +1695,41 @@ def main_draft():
     _, _, full_dur = ffprobe(video)
     duration = 60.0 if cfg.get("sample") else full_dur
     duration = min(duration, full_dur)
-    wav = WORK / "audio.wav"
-    try:
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
-               "-vn", "-ar", "16000", "-ac", "1"]
-        if cfg.get("sample"):
-            cmd += ["-t", "60"]
-        cmd += [str(wav)]
-        subprocess.run(cmd, check=True)
-        data = transcribe(wav, duration,
-                          lambda f: PROG.update(10 + 25 * f,
-                                                "အသံ မှတ်သားနေတယ်"))
-    except Exception as e:
-        fail("အသံ မှတ်သား (ASR)", e)
+    if resumed and ckpt.get("duration"):
+        duration = min(float(ckpt["duration"]), full_dur)
+    data = None
+    if not resumed:
+        wav = WORK / "audio.wav"
+        try:
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i",
+                   str(video), "-vn", "-ar", "16000", "-ac", "1"]
+            if cfg.get("sample"):
+                cmd += ["-t", "60"]
+            cmd += [str(wav)]
+            subprocess.run(cmd, check=True)
+            data = transcribe(wav, duration,
+                              lambda f: PROG.update(10 + 25 * f,
+                                                    "အသံ မှတ်သားနေတယ်"))
+        except Exception as e:
+            fail("အသံ မှတ်သား (ASR)", e)
     PROG.update(35, "အသံ မှတ်သားပြီး")
     PROG.update(40, "အချိန် ညှိနေတယ်")
     ivs = []
-    try:
-        ivs = ocr_intervals(video, duration)
-    except Exception as e:
-        print("OCR intervals skipped:", e, flush=True)
+    if not resumed:
+        try:
+            ivs = ocr_intervals(video, duration)
+        except Exception as e:
+            print("OCR intervals skipped:", e, flush=True)
     system_text = SYSTEM6
     if cfg.get("glossary"):
         system_text += ("\nGlossary — always keep these names/places "
                         "in English letters: " + str(cfg["glossary"]))
     PROG.update(50, "ဘာသာပြန်နေတယ်")
     try:
-        if len(ivs) >= 3:
+        if resumed:
+            cues = ckpt["cues"]
+            print(f"checkpoint resume: {len(cues)} cues", flush=True)
+        elif len(ivs) >= 3:
             cues = build_caption_cues(data, ivs)
             print(f"caption cues: {len(cues)} from {len(ivs)} "
                   "intervals", flush=True)
@@ -1648,7 +1737,12 @@ def main_draft():
             cues = build_cues(data)
             print(f"sentence cues: {len(cues)} (OCR intervals: "
                   f"{len(ivs)})", flush=True)
-        mys = gemini_translate([c["text"] for c in cues], system_text)
+        if not resumed and ckpt_rel is not None:
+            _ckpt_upload(ckpt_rel, "cues.json",
+                         {"src_url": SRC_URL, "duration": duration,
+                          "cues": cues})
+        mys = gemini_translate([c["text"] for c in cues], system_text,
+                               ckpt_rel)
         segs = [{"start": c["start"], "end": c["end"], "en": c["text"],
                  "my": clean_my(m)} for c, m in zip(cues, mys)]
     except Exception as e:
