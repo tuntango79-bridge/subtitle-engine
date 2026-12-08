@@ -805,7 +805,7 @@ def _gemini_call(model, body):
         raise _gemini_http_error(401)
     waits = [30, 60, 120]
     for ki, key in enumerate(keys):
-                  timeout_tries = 0
+        timeout_tries = 0
         label = "vault key" if key is None else f"key {ki + 1}"
         attempt = 0
         while True:
