@@ -1963,6 +1963,18 @@ def main_render():
                 title = str(jd["title"])
             if jd.get("duration"):
                 duration = min(full_dur, float(jd["duration"]))
+            if not segs and jd.get("segs"):
+                # Big jobs cannot fit their cues in the Telegraph
+                # export ticket (CONTENT_TOO_BIG) — the app then
+                # sends an empty-segs ticket and the draft's own
+                # cues are used.
+                segs = [{"start": float(s.get("start", 0)),
+                         "end": float(s.get("end", 0)),
+                         "en": s.get("en", ""),
+                         "my": s.get("my", "")}
+                        for s in jd["segs"]]
+                print(f"render segs from job.json: {len(segs)}",
+                      flush=True)
         except Exception as e:
             print("job.json read skipped:", e, flush=True)
     if segs:
