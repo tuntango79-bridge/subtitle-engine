@@ -1280,7 +1280,8 @@ def render(video, segs, cfg, duration, cb):
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f",
                         "concat", "-safe", "0", "-i",
                         str(lst.resolve()),
-                        "-c", "copy", str(out_path.resolve())],
+                        "-c", "copy", "-movflags", "+faststart",
+                        str(out_path.resolve())],
                        check=True)
     return out_path
 
@@ -1809,6 +1810,21 @@ def deliver_video_file(path):
         return False
     path = pathlib.Path(path).resolve()
     local = f"http://127.0.0.1:8081/bot{BOT_TOKEN}"
+    # Cover thumbnail + real duration/size, so Telegram shows a
+    # proper playable video instead of a blank file tile at 0:00.
+    thumb = path.parent / "thumb.jpg"
+    try:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+                        "-ss", "10", "-i", str(path),
+                        "-frames:v", "1", "-vf", "scale=320:-2",
+                        str(thumb)], check=True, timeout=120)
+    except Exception as e:
+        print("thumbnail failed:", e, flush=True)
+        thumb = None
+    try:
+        vw, vh, vdur = ffprobe(path)
+    except Exception:
+        vw, vh, vdur = 0, 0, 0
     started = False
     logged_out = False
     try:
@@ -1855,13 +1871,17 @@ def deliver_video_file(path):
             print("local delivery: bot not live on local server",
                   flush=True)
             return False
-        r = requests.post(
-            f"{local}/sendVideo",
-            data={"chat_id": str(CHAT_ID),
-                  "supports_streaming": "true",
-                  "video": f"file:///work/{path.name}",
-                  "caption": "ပြီးပြီ ✓"},
-            timeout=3600)
+        vdata = {"chat_id": str(CHAT_ID),
+                 "supports_streaming": "true",
+                 "video": f"file:///work/{path.name}",
+                 "duration": str(int(vdur)),
+                 "width": str(int(vw)),
+                 "height": str(int(vh)),
+                 "caption": "ပြီးပြီ ✓"}
+        if thumb is not None:
+            vdata["thumbnail"] = f"file:///work/{thumb.name}"
+        r = requests.post(f"{local}/sendVideo", data=vdata,
+                          timeout=3600)
         res = r.json()
         print("local sendVideo ok:", res.get("ok"), flush=True)
         if not res.get("ok"):
@@ -1870,12 +1890,19 @@ def deliver_video_file(path):
             # Fallback: multipart upload through the local server
             # (the 50 MB cap is a cloud-API limit, not a local one).
             with open(path, "rb") as f:
+                up_files = {"video": (path.name, f, "video/mp4")}
+                if thumb is not None:
+                    up_files["thumbnail"] = (
+                        thumb.name, open(thumb, "rb"), "image/jpeg")
                 r = requests.post(
                     f"{local}/sendVideo",
                     data={"chat_id": str(CHAT_ID),
                           "supports_streaming": "true",
+                          "duration": str(int(vdur)),
+                          "width": str(int(vw)),
+                          "height": str(int(vh)),
                           "caption": "ပြီးပြီ ✓"},
-                    files={"video": (path.name, f, "video/mp4")},
+                    files=up_files,
                     timeout=3600)
             res = r.json()
             print("local sendVideo (upload) ok:", res.get("ok"),
@@ -1916,7 +1943,7 @@ def main_deliver_test():
     print("DELIVER TEST:", "OK" if ok else "FAILED", flush=True)
     if CHAT_ID:
         tg("sendMessage", chat_id=CHAT_ID,
-           text=("စမ်းသပ်: bot က video ဖိုင် တန်း ပို့တာ "
+           text=("Video ကို အဖုံးပုံ နဲ့ ပြန်ပို့တာ "
                  + ("အောင်တယ် ✓" if ok else "မအောင်ဘူး ✗")))
 
 
@@ -2015,8 +2042,7 @@ def main_render():
     if CHAT_ID:
         if delivered:
             tg("sendMessage", chat_id=CHAT_ID,
-               text="ပြီးပြီ ✓ Video ကို ဒီ chat ထဲ ဖိုင် အနေနဲ့ "
-                    "ပို့ထားတယ်")
+               text="ပြီးပြီ ✓ Video ကို ဒီ chat ထဲ ပို့ထားတယ်")
         else:
             tg("sendMessage", chat_id=CHAT_ID,
                text=f"ပြီးပြီ ✓ Download: {video_url}")
