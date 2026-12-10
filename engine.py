@@ -2009,8 +2009,9 @@ def main_render():
                       flush=True)
         except Exception as e:
             print("job.json read skipped:", e, flush=True)
-    if segs:
-        duration = min(duration, max(s["end"] for s in segs) + 0.5)
+    # NOTE: do NOT cap duration at last cue end — movies often have
+    # an ending scene after the last line (full1208c1 lost its final
+    # 12.7s to this cap, found 2026-12-10). Render to full_dur.
     srt_path = WORK / "subtitles.srt"
     srt_path.write_text(build_srt(segs), encoding="utf-8")
     try:
