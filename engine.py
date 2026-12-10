@@ -1215,7 +1215,7 @@ def render(video, segs, cfg, duration, cb):
     # 405-wide display) gains nothing from a 720-wide canvas — it only
     # inflates the file. Small source -> FastMM-size 480x854 with a
     # tight bitrate cap; genuinely HD source -> 720x1280.
-    if nw <= 500:
+    if nw <= 720:
         W, H, MAXRATE = 480, 854, "850k"
     else:
         W, H, MAXRATE = 720, 1280, "1400k"
@@ -1259,7 +1259,7 @@ def render(video, segs, cfg, duration, cb):
                ["-filter_complex", ";".join(fc), "-map", base])
         if audio:
             cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "96k"]
-        cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                 "-maxrate", MAXRATE,
                 "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
                 "-pix_fmt", "yuv420p", str(part)]
