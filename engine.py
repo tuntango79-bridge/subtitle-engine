@@ -1164,16 +1164,34 @@ def render_pngs(segs, png_dir, video_w, base_font, colour):
                 return sum((_fl if la else _fm).getlength(x)
                            for x, la in runs(t))
 
-            lines, cur = [], ""
-            for wtok in s["my"].split():
-                t = (cur + " " + wtok).strip()
-                if cur and line_w(t) > max_w:
-                    lines.append(cur)
-                    cur = wtok
+            # Balanced wrap: choose the split that makes both lines
+            # similar length, so phrases are not torn apart by greedy fill
+            # (e.g. "ငါပျော်တယ် သူ / ဘယ်လိုနေမလဲမသိ" is wrong;
+            #  "ငါပျော်တယ် / သူဘယ်လိုနေမလဲမသိဘူး" is right).
+            toks = s["my"].split()
+            if line_w(s["my"]) <= max_w or len(toks) < 2:
+                lines = [s["my"]]
+            else:
+                best = None
+                for k in range(1, len(toks)):
+                    l1, l2 = " ".join(toks[:k]), " ".join(toks[k:])
+                    w1, w2 = line_w(l1), line_w(l2)
+                    if w1 <= max_w and w2 <= max_w:
+                        score = abs(w1 - w2)
+                        if best is None or score < best[0]:
+                            best = (score, [l1, l2])
+                if best:
+                    lines = best[1]
                 else:
-                    cur = t
-            if cur:
-                lines.append(cur)
+                    lines, cur = [], ""
+                    for wtok in toks:
+                        t = (cur + " " + wtok).strip()
+                        if cur and line_w(t) > max_w:
+                            lines.append(cur); cur = wtok
+                        else:
+                            cur = t
+                    if cur:
+                        lines.append(cur)
             if len(lines) <= 2 or size <= max(12, int(base_font * 0.55)):
                 break
             size -= 2
