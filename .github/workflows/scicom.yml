@@ -1,0 +1,28 @@
+name: scicom-test
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet transformers safetensors soundfile huggingface_hub
+      - name: fetch sample
+        run: |
+          curl -sL -o sample60.wav "https://github.com/${{ github.repository }}/releases/download/job-full1208c1/sample60.wav"
+          curl -sL -o sample_cues.json "https://github.com/${{ github.repository }}/releases/download/job-full1208c1/sample_cues.json"
+          ls -la
+      - name: align
+        run: python scicom_align.py
+      - name: upload result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload job-full1208c1 scicom_out.json --clobber
