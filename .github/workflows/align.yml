@@ -1,0 +1,37 @@
+name: align
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: true
+jobs:
+  align:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install
+        run: |
+          pip install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: fetch job + source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sL -o job.json "https://github.com/${{ github.repository }}/releases/download/job-${{ inputs.job_id }}/job.json"
+          curl -sL -o source.mp4 "https://github.com/${{ github.repository }}/releases/download/job-${{ inputs.job_id }}/source.mp4"
+          ffmpeg -y -loglevel error -i source.mp4 -ac 1 -ar 16000 audio.wav
+          ls -la job.json audio.wav
+      - name: align chunk
+        run: python align.py ${{ matrix.chunk }} 6
+      - name: upload result to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "job-${{ inputs.job_id }}" "align_${{ matrix.chunk }}.json" --clobber
