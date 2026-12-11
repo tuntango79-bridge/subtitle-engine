@@ -4,6 +4,8 @@ on:
     inputs:
       job_id:
         required: true
+permissions:
+  contents: write
 jobs:
   align:
     runs-on: ubuntu-latest
