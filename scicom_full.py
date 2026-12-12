@@ -1,7 +1,7 @@
 import json, sys, subprocess
 import soundfile as sf
 from huggingface_hub import snapshot_download
-chunk = int(sys.argv[1]); nch = 6
+chunk = int(sys.argv[1]); nch = 12
 job = json.load(open("job.json")); segs = job["segs"]
 per = (len(segs) + nch - 1) // nch
 part = segs[chunk*per:(chunk+1)*per]
@@ -15,13 +15,6 @@ audio, sr = sf.read("chunk.wav")
 text = " ".join(s["en"] for s in part)
 out = fa.align(audio, text)
 # map words back to cues by word count
-res = []; idx = 0
-for s in part:
-    n = len(s["en"].split())
-    words = out[idx:idx+n]; idx += n
-    if words:
-        res.append({"start": words[0]["start"] + t0 + 0.39, "end": words[-1]["end"] + t0 + 0.39})
-    else:
-        res.append({"start": s["start"], "end": s["end"]})
-json.dump(res, open(f"scicom2_{chunk}.json","w"))
-print(chunk, len(res), len(out), idx)
+res = [{"word": w["word"], "start": w["start"] + t0 + 0.39, "end": w["end"] + t0 + 0.39} for w in out]
+json.dump(res, open(f"scicom3_{chunk}.json","w"))
+print(chunk, len(res))
