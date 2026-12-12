@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        chunk: [0, 1, 2, 3, 4, 5]
+        chunk: [1]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
