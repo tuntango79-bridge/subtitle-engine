@@ -234,6 +234,13 @@ class Progress:
                 and now - self.last_t < 30):
             return
         self.last_pct, self.last_stage, self.last_t = pct, stage, now
+        # Mini App progress: same % the bot message shows, on the
+        # status page the app polls (incl. the delivery stage).
+        try:
+            telegraph_upsert_status({"pct": pct, "label": stage,
+                                     "phase": MODE})
+        except Exception:
+            pass
         if not CHAT_ID:
             print(f"progress {pct}% — {stage}", flush=True)
             return
@@ -251,6 +258,11 @@ PROG = Progress()
 
 
 def fail(stage_my, err):
+    try:
+        telegraph_upsert_status({"stage": "failed",
+                                 "label": f"{stage_my} မှာ ရပ်သွားတယ်"})
+    except Exception:
+        pass
     if CHAT_ID:
         tg("sendMessage", chat_id=CHAT_ID,
            text=f"❌ အဆင့် «{stage_my}» မှာ ရပ်သွားပါတယ်\n{err}")
@@ -1723,6 +1735,9 @@ def main_draft():
         print("SRC_URL and CHAT_ID are required", flush=True)
         sys.exit(2)
     cfg = load_settings()
+    telegraph_upsert_status({"stage": "working", "pct": 2,
+                             "label": "ဒေါင်းလုပ် နေတယ်",
+                             "chat_id": CHAT_ID})
     ckpt_rel = None
     ckpt = None
     if not os.environ.get("SKIP_UPLOAD"):
@@ -2011,6 +2026,8 @@ def main_render():
     if isinstance(entry.get("settings"), dict):
         cfg.update(entry["settings"])
     title = str(entry.get("title") or JOB_ID)
+    telegraph_upsert_status({"stage": "rendering", "pct": 5,
+                             "label": "Export စတင်နေတယ်"})
     PROG.update(10, "Source ဆွဲနေတယ်")
     try:
         rel = gh_release(title)
@@ -2072,16 +2089,23 @@ def main_render():
         upload_asset(rel, srt_path, "application/x-subrip")
     except Exception as e:
         fail("GitHub သို့ တင်", e)
-    fields = {"title": title, "stage": "done", "pct": 100,
-              "result": video_url}
-    if CHAT_ID:
-        fields["chat_id"] = CHAT_ID
-    telegraph_upsert_status(fields)
+    # 100% must mean "video is in the bot chat": mark delivering
+    # first, deliver, and only then write stage done / pct 100.
+    telegraph_upsert_status({"title": title, "stage": "delivering",
+                             "pct": 97, "label": "Bot ကို ပို့နေတယ်",
+                             "result": video_url})
+    PROG.update(97, "Bot ကို ပို့နေတယ်")
     delivered = False
     try:
         delivered = deliver_video_file(out)
     except Exception as e:
         print("local delivery failed:", e, flush=True)
+    fields = {"title": title, "stage": "done", "pct": 100,
+              "result": video_url, "delivered": bool(delivered),
+              "label": "ပြီးပါပြီ ✓"}
+    if CHAT_ID:
+        fields["chat_id"] = CHAT_ID
+    telegraph_upsert_status(fields)
     PROG.update(100, "ပြီးပါပြီ ✓")
     if CHAT_ID:
         if delivered:

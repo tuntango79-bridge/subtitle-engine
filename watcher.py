@@ -175,11 +175,16 @@ def poll_jobs():
                 if user and re.match(r"https?://\S+$", url):
                     print("job from user:", user.get("id"),
                           user.get("username"), url[:60], flush=True)
+                    # Mini App supplies job_id so it can poll that
+                    # project's % from the moment it is submitted.
+                    jid = str(e.get("job_id") or "")
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{4,32}", jid):
+                        jid = uuid.uuid4().hex[:10]
                     gh_dispatch("process.yml",
                                 {"src_url": url,
                                  "chat_id": str(user.get("id")),
                                  "message_id": "",
-                                 "job_id": uuid.uuid4().hex[:10],
+                                 "job_id": jid,
                                  "mode": "draft"})
                 else:
                     print("job rejected (unverified or bad url)",
