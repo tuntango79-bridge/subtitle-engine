@@ -1148,7 +1148,7 @@ def render_pngs(segs, png_dir, video_w, base_font, colour):
     png_dir = pathlib.Path(png_dir)
     png_dir.mkdir(parents=True, exist_ok=True)
     probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-    max_w = int(video_w * 0.94)
+    max_w = int(video_w * 0.84)
 
     def make_fonts(size):
         kw = {}
