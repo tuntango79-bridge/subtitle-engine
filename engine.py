@@ -1764,7 +1764,7 @@ def main_draft():
     PROG.update(35, "အသံ မှတ်သားပြီး")
     PROG.update(40, "အချိန် ညှိနေတယ်")
     ivs = []
-    if not resumed:
+    if False:  # OCR disabled: word alignment replaces it, OCR hung >1h
         try:
             ivs = ocr_intervals(video, duration)
         except Exception as e:
