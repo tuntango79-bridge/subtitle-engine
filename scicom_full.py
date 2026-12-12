@@ -12,17 +12,16 @@ sys.path.insert(0, path)
 from align import ForcedAligner
 fa = ForcedAligner(path, device="cpu")
 audio, sr = sf.read("chunk.wav")
-# align per cue in small windows to avoid drift
-res = []
+text = " ".join(s["en"] for s in part)
+out = fa.align(audio, text)
+# map words back to cues by word count
+res = []; idx = 0
 for s in part:
-    a = max(0, s["start"] - t0 - 1.5); b = min(len(audio)/sr, s["end"] - t0 + 1.5)
-    seg_audio = audio[int(a*sr):int(b*sr)]
-    try:
-        out = fa.align(seg_audio, s["en"])
-        ns = out[0]["start"] + a + t0 + 0.39
-        ne = out[-1]["end"] + a + t0 + 0.39
-    except Exception as e:
-        ns, ne = s["start"], s["end"]
-    res.append({"start": ns, "end": ne})
-json.dump(res, open(f"scicom_{chunk}.json","w"))
-print(chunk, len(res))
+    n = len(s["en"].split())
+    words = out[idx:idx+n]; idx += n
+    if words:
+        res.append({"start": words[0]["start"] + t0 + 0.39, "end": words[-1]["end"] + t0 + 0.39})
+    else:
+        res.append({"start": s["start"], "end": s["end"]})
+json.dump(res, open(f"scicom2_{chunk}.json","w"))
+print(chunk, len(res), len(out), idx)
