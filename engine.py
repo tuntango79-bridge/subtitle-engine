@@ -461,7 +461,11 @@ def _get_text(url):
 def download_hls(master_url, work):
     lines = [l.strip() for l in _get_text(master_url).splitlines()
              if l.strip()]
-    variant, best = None, -1
+    variant, best, audio_url = None, -1, None
+    for l in lines:
+        if l.startswith("#EXT-X-MEDIA") and "TYPE=AUDIO" in l:
+            mm = re.search(r'URI="([^"]+)"', l)
+            if mm: audio_url = urllib.parse.urljoin(master_url, mm.group(1))
     for i, l in enumerate(lines):
         if l.startswith("#EXT-X-STREAM-INF"):
             mb = re.search(r"BANDWIDTH=(\d+)", l)
@@ -513,9 +517,30 @@ def download_hls(master_url, work):
                         break
                     out.write(b)
     out_mp4 = work / "source.mp4"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i",
-                    str(joined), "-c", "copy", "-movflags", "+faststart",
-                    str(out_mp4)], check=True)
+    # separate audio rendition?
+    probe = subprocess.run(["ffprobe","-v","error","-select_streams","a",
+        "-show_entries","stream=index","-of","csv=p=0",str(joined)],
+        capture_output=True, text=True).stdout.strip()
+    if not probe and audio_url:
+        alines=[l.strip() for l in _get_text(audio_url).splitlines() if l.strip()]
+        asegs=[urllib.parse.urljoin(audio_url,l) for l in alines if not l.startswith("#")]
+        ainit=None
+        for l in alines:
+            if l.startswith("#EXT-X-MAP"):
+                mm=re.search(r'URI="([^"]+)"',l)
+                if mm: ainit=urllib.parse.urljoin(audio_url,mm.group(1))
+        ajobs=list(enumerate(asegs))
+        if ainit: ajobs=[(-1,ainit)]+ajobs
+        with ThreadPoolExecutor(6) as ex: aparts=list(ex.map(fetch,ajobs))
+        ajoined=work/"ajoined.ts"
+        with open(ajoined,"wb") as out:
+            for p in aparts: out.write(open(p,"rb").read())
+        subprocess.run(["ffmpeg","-y","-loglevel","error","-i",str(joined),
+            "-i",str(ajoined),"-c","copy","-movflags","+faststart",str(out_mp4)],check=True)
+    else:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i",
+                        str(joined), "-c", "copy", "-movflags", "+faststart",
+                        str(out_mp4)], check=True)
     return out_mp4
 
 
