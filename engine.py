@@ -1383,7 +1383,7 @@ def _gh_hdr():
 def list_assets(release):
     r = requests.get(
         f"https://api.github.com/repos/{GH_REPO}/releases/"
-        f"{release['id']}/assets", headers=_gh_hdr(), timeout=60)
+        f"{release['id']}/assets?per_page=100", headers=_gh_hdr(), timeout=60)
     r.raise_for_status()
     return r.json()
 
