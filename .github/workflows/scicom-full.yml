@@ -22,12 +22,12 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: fetch
         run: |
-          curl -sL -o job.json "https://github.com/${{ github.repository }}/releases/download/job-full1208c1/job.json"
-          curl -sL -o source.mp4 "https://github.com/${{ github.repository }}/releases/download/job-full1208c1/source.mp4"
+          curl -sL -o job.json "https://github.com/${{ github.repository }}/releases/download/job-new1213d/job.json"
+          curl -sL -o source.mp4 "https://github.com/${{ github.repository }}/releases/download/job-new1213d/source.mp4"
           ls -la
       - name: align
         run: python scicom_full.py ${{ matrix.chunk }}
       - name: upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload job-full1208c1 scicom3_${{ matrix.chunk }}.json --clobber
+        run: gh release upload job-new1213d scicom3_${{ matrix.chunk }}.json --clobber
