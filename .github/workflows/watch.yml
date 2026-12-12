@@ -1,7 +1,7 @@
 name: watch
 
 on:
-  workflow_dispatch
+  workflow_dispatch:
   # Fallback if the self-chain dies (it did 2026-12-08): a fresh
   # watcher pass at least every 5 minutes picks up app jobs/exports.
   schedule:
