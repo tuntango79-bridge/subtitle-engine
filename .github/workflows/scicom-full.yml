@@ -1,0 +1,33 @@
+name: scicom-full
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  align:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet transformers safetensors soundfile huggingface_hub
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: fetch
+        run: |
+          curl -sL -o job.json "https://github.com/${{ github.repository }}/releases/download/job-full1208c1/job.json"
+          curl -sL -o source.mp4 "https://github.com/${{ github.repository }}/releases/download/job-full1208c1/source.mp4"
+          ls -la
+      - name: align
+        run: python scicom_full.py ${{ matrix.chunk }}
+      - name: upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload job-full1208c1 scicom_${{ matrix.chunk }}.json --clobber
