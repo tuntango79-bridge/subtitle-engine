@@ -52,7 +52,7 @@ STATUS_PATH = os.environ.get("STATUS_PATH", "")
 EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
 GBASE = "https://generativelanguage.googleapis.com/v1beta"
 CHUNK_S = 240
-PAUSE_SPLIT = 0.8
+PAUSE_SPLIT = 0.45
 WORK = pathlib.Path("job")
 WORK.mkdir(exist_ok=True)
 
@@ -2174,6 +2174,26 @@ def _cap_overlaps(segs):
     return segs
 
 
+def _clean_segs(segs):
+    """Final cue hygiene on EVERY draft and render: sort by start
+    (aligned cues can come back out of order — a later cue starting
+    seconds before the previous one reads as 'not matching'), drop
+    exact duplicates at the same time, cap overlaps, and drop cues
+    squeezed to nothing. Never re-extend past the next cue."""
+    segs = [dict(s) for s in segs if (s.get("my") or "").strip()]
+    segs.sort(key=lambda s: (s["start"], s["end"]))
+    out, seen = [], set()
+    for s in segs:
+        key = (round(s["start"], 2), s["my"].strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+    out = _cap_overlaps(_cap_duration(out))
+    out = _cap_overlaps(out)
+    return [s for s in out if s["end"] > s["start"] + 0.05]
+
+
 
 # Parallel Scicom alignment: 12 chunks over 4 worker processes, model
 # loaded once per worker (sequential align took hours at 74%/1h).
@@ -2524,7 +2544,7 @@ def main_draft():
     segs = align_segs_scicom(video, segs)
     # Split long/merged cues on EVERY draft, aligned or not
     # (idempotent after alignment: already <=7 MY words).
-    segs = _cap_overlaps(_cap_duration(_split_long_segs(segs)))
+    segs = _clean_segs(_split_long_segs(segs))
     job_path = WORK / "job.json"
     job_path.write_text(json.dumps(
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
@@ -2814,6 +2834,8 @@ def main_render():
     # NOTE: do NOT cap duration at last cue end — movies often have
     # an ending scene after the last line (full1208c1 lost its final
     # 12.7s to this cap, found 2026-12-10). Render to full_dur.
+    segs = _clean_segs(_split_long_segs(segs))
+    print(f"render segs cleaned: {len(segs)}", flush=True)
     srt_path = WORK / "subtitles.srt"
     srt_path.write_text(build_srt(segs), encoding="utf-8")
     render_cb = lambda f: PROG.update(20 + 70 * f,
