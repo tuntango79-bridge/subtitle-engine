@@ -318,6 +318,59 @@ def _telegraph_write(path, title, arr):
 JOBFIX_INDEX_PATH = "Subtitle-JobFix-Index-12-07"
 
 
+def _telegraph_read_json(path):
+    """Return any JSON value stored in a Telegraph page, or None."""
+    try:
+        r = requests.get(f"https://api.telegra.ph/getPage/{path}",
+                         params={"return_content": "true"},
+                         headers={"User-Agent": UA}, timeout=30)
+        d = r.json()
+        if not d.get("ok"):
+            return None
+        parts = []
+
+        def walk(nodes):
+            for n in nodes or []:
+                if isinstance(n, str):
+                    parts.append(n)
+                elif isinstance(n, dict):
+                    walk(n.get("children"))
+
+        walk(d["result"].get("content"))
+        return json.loads(html.unescape("".join(parts)).strip())
+    except Exception as e:
+        print("telegraph json read failed:", path, e, flush=True)
+        return None
+
+
+def load_jobfix_segs(job_id):
+    """Load the latest corrected/draft segs from chunked JobFix pages.
+
+    Large export tickets cannot carry segs through Telegraph, so the
+    app sends segs=[]; render must then use JobFix (the same segs the
+    editor showed), never silently fall back to an older release
+    job.json. Returns [] when no usable JobFix entry exists.
+    """
+    idx = _telegraph_read_json(JOBFIX_INDEX_PATH)
+    if not isinstance(idx, dict):
+        return []
+    entry = idx.get(str(job_id))
+    if not isinstance(entry, dict):
+        return []
+    segs = []
+    for page in entry.get("pages") or []:
+        payload = _telegraph_read_json(page)
+        if not isinstance(payload, dict):
+            print("jobfix page unreadable:", page, flush=True)
+            return []
+        chunk = payload.get("segs")
+        if not isinstance(chunk, list):
+            print("jobfix page has no segs:", page, flush=True)
+            return []
+        segs.extend(chunk)
+    return segs
+
+
 def _telegraph_create(title, payload):
     """Create one Telegraph page holding payload JSON in <pre> nodes.
     Returns page path or None. Telegraph caps content ~64 KB, so
@@ -2281,7 +2334,9 @@ def main_render():
               "render mode", flush=True)
         sys.exit(2)
     entries = _telegraph_read(EXPORTS_PATH)
-    entry = next((e for e in entries
+    # Re-export appends a new ticket while old sent tickets remain;
+    # always render the LATEST ticket for this job, never the first.
+    entry = next((e for e in reversed(entries)
                   if isinstance(e, dict)
                   and str(e.get("job_id")) == str(JOB_ID)), None)
     if entry is None:
@@ -2292,6 +2347,18 @@ def main_render():
         segs.append({"start": float(s.get("start", 0)),
                      "end": float(s.get("end", 0)),
                      "en": s.get("en", ""), "my": s.get("my", "")})
+    if not segs:
+        # Empty-segs ticket (too big for Telegraph): use the exact
+        # JobFix segs shown in the editor. Release job.json is only
+        # a last resort below and may hold an older correction.
+        for s in load_jobfix_segs(JOB_ID):
+            segs.append({"start": float(s.get("start", 0)),
+                         "end": float(s.get("end", 0)),
+                         "en": s.get("en", ""),
+                         "my": s.get("my", "")})
+        if segs:
+            print(f"render segs from JobFix: {len(segs)}",
+                  flush=True)
     cfg = dict(DEFAULT_CFG)
     if isinstance(entry.get("settings"), dict):
         cfg.update(entry["settings"])
@@ -2326,10 +2393,7 @@ def main_render():
             if jd.get("duration"):
                 duration = min(full_dur, float(jd["duration"]))
             if not segs and jd.get("segs"):
-                # Big jobs cannot fit their cues in the Telegraph
-                # export ticket (CONTENT_TOO_BIG) — the app then
-                # sends an empty-segs ticket and the draft's own
-                # cues are used.
+                # Last resort only: ticket and JobFix both empty.
                 segs = [{"start": float(s.get("start", 0)),
                          "end": float(s.get("end", 0)),
                          "en": s.get("en", ""),
