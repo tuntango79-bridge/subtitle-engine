@@ -960,7 +960,16 @@ def gemini_translate(lines, system_text, ckpt_rel=None):
         batch = lines[i:i + B]
         if all(out[i + j] is not None for j in range(len(batch))):
             continue
-        got = _translate_batch(model, batch, system_text)
+        try:
+            got = _translate_batch(model, batch, system_text)
+        except Exception:
+            if _GEMINI_MODEL_IDX[0] + 1 >= len(_GEMINI_MODELS):
+                raise
+            _GEMINI_MODEL_IDX[0] += 1
+            _SPENT_KEYS.clear()
+            model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+            print(f"switching model to {model}", flush=True)
+            got = _translate_batch(model, batch, system_text)
         for j in range(len(batch)):
             out[i + j] = got.get(j + 1)
             if out[i + j]:
