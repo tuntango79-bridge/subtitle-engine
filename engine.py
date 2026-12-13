@@ -1437,8 +1437,9 @@ def render(video, segs, cfg, duration, cb):
     audio = has_audio(video)
     WIN = 300.0
     nwin = max(1, int(duration // WIN) + (1 if duration % WIN > 0.5 else 0))
-    parts = []
-    for wi in range(nwin):
+    parts = [WORK / f"part{wi:03d}.mp4" for wi in range(nwin)]
+
+    def render_window(wi):
         w0, w1 = wi * WIN, min(duration, (wi + 1) * WIN)
         win_pngs = [(p, s - w0, e - w0) for p, s, e in pngs
                     if e > w0 and s < w1]
@@ -1460,7 +1461,7 @@ def render(video, segs, cfg, duration, cb):
             fc.append(f"{base}[{j + 1}:v]overlay=(W-w)/2:{band_cy}-h/2:"
                       f"enable='between(t,{max(0.0, s):.3f},{e:.3f})'{out}")
             base = out
-        part = WORK / f"part{wi:03d}.mp4"
+        part = parts[wi]
         cmd = (["ffmpeg", "-y", "-loglevel", "error"] + inputs +
                ["-filter_complex", ";".join(fc), "-map", base])
         if audio:
@@ -1469,10 +1470,17 @@ def render(video, segs, cfg, duration, cb):
                 "-maxrate", MAXRATE,
                 "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
                 "-pix_fmt", "yuv420p", str(part)]
+        cmd[1:1] = ["-threads", "1"]
         print(f"render window {wi + 1}/{nwin}", flush=True)
         subprocess.run(cmd, check=True)
-        parts.append(part)
-        cb((wi + 1) / nwin)
+        return wi
+    done = 0
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for fut in [ex.submit(render_window, wi)
+                    for wi in range(nwin)]:
+            fut.result()
+            done += 1
+            cb(done / nwin)
     out_path = WORK / "output.mp4"
     if len(parts) == 1:
         parts[0].replace(out_path)
