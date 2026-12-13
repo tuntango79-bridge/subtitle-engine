@@ -1,0 +1,41 @@
+name: render-matrix
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: true
+        type: string
+      token:
+        required: true
+        type: string
+      parts:
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.parts) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: ensure ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -1
+      - name: render part
+        env:
+          GH_REPO: ${{ github.repository }}
+          JOB_ID: ${{ inputs.job_id }}
+          RENDER_TOKEN: ${{ inputs.token }}
+        run: python3 render_chunk.py ${{ matrix.part }}
+      - name: upload part
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "job-${{ inputs.job_id }}" "render_part_${{ inputs.token }}_${{ matrix.part }}.mp4" --clobber
