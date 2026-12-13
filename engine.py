@@ -1929,7 +1929,7 @@ def _align_init(model_path):
 
 def _align_chunk(task):
     """One chunk: extract 16kHz wav, align, return (chunk, words)
-    with times already shifted to global +0.39 perceptual offset."""
+    with times already shifted to global +0.29 perceptual offset (was 0.39; his 2026-12-13 verdict: slightly late)."""
     import soundfile as sf
     chunk, video, t0, t1, text = task
     wav = WORK / f"align_chunk{chunk}.wav"
@@ -1940,14 +1940,14 @@ def _align_chunk(task):
     audio, _sr = sf.read(str(wav))
     out = _FA.align(audio, text)
     return chunk, [{"word": w["word"],
-                    "start": w["start"] + t0 + 0.39,
-                    "end": w["end"] + t0 + 0.39} for w in out]
+                    "start": w["start"] + t0 + 0.29,
+                    "end": w["end"] + t0 + 0.29} for w in out]
 
 
 def align_segs_scicom(video, segs):
     """Word-by-word forced alignment (Scicom Whisper-Large-V3-Turbo),
     the proven manual method, now automatic in draft: 12 chunks with
-    boundaries from the draft segs, +0.39s perceptual offset, cue
+    boundaries from the draft segs, +0.29s perceptual offset, cue
     start = first word, end = max(last word, start+0.8), overlap cap
     next-0.05, split cues >7 MY words (parts timed by
     their aligned EN words). Any failure returns the
@@ -2322,6 +2322,13 @@ def main_deliver_test():
     dest = download_asset(asset, WORK / "output.mp4")
     ok = deliver_video_file(dest)
     print("DELIVER TEST:", "OK" if ok else "FAILED", flush=True)
+    if ok:
+        try:
+            telegraph_upsert_status(
+                {"stage": "done", "pct": 100, "delivered": True,
+                 "label": "ပြီးပါပြီ ✓"})
+        except Exception:
+            pass
     if CHAT_ID:
         tg("sendMessage", chat_id=CHAT_ID,
            text=("Video ကို အဖုံးပုံ နဲ့ ပြန်ပို့တာ "
