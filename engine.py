@@ -1412,6 +1412,16 @@ def gh_release(title):
 def upload_asset(release, path, ctype):
     hdr = {"Authorization": f"Bearer {GH_TOKEN}", "User-Agent": UA,
            "Content-Type": ctype}
+    # delete same-name asset first (re-draft 422 duplicate)
+    try:
+        hdr2 = {"Authorization": f"Bearer {GH_TOKEN}",
+                "Accept": "application/vnd.github+json", "User-Agent": UA}
+        for a in requests.get(release["assets_url"] + "?per_page=100",
+                              headers=hdr2, timeout=60).json():
+            if a.get("name") == path.name:
+                requests.delete(a["url"], headers=hdr2, timeout=60)
+    except Exception as e:
+        print("asset delete skipped:", e, flush=True)
     url = release["upload_url"].split("{")[0] + f"?name={path.name}"
     with open(path, "rb") as f:
         r = requests.post(url, headers=hdr, data=f, timeout=3600)
