@@ -318,33 +318,56 @@ def _telegraph_write(path, title, arr):
 JOBFIX_INDEX_PATH = "Subtitle-JobFix-Index-12-07"
 
 
+def _telegraph_create(title, payload):
+    """Create one Telegraph page holding payload JSON in <pre> nodes.
+    Returns page path or None. Telegraph caps content ~64 KB, so
+    callers must keep payloads small (see chunking below)."""
+    text = json.dumps(payload, ensure_ascii=False)
+    nodes = [{"tag": "pre", "children": [text[i:i + 20000]]}
+             for i in range(0, len(text), 20000)]
+    r = requests.post(
+        "https://api.telegra.ph/createPage",
+        data={"access_token": TELEGRAPH_TOKEN, "title": title,
+              "content": json.dumps(nodes, ensure_ascii=False)},
+        headers={"User-Agent": UA}, timeout=30)
+    d = r.json()
+    if not d.get("ok"):
+        print("telegraph createPage failed:", d, flush=True)
+        return None
+    return d["result"]["path"]
+
+
 def publish_job_telegraph(job_path):
-    """Publish this draft's job JSON to a Telegraph page and
-    register it in the JobFix index. The Mini App checks that
-    index FIRST when loading a draft (its built-in raw-GitHub
-    fallback names the OLD repo), so this is what makes drafts
-    from the new repo load in the editor. Best-effort: any
-    failure is logged, never fatal. Long jobs are split across
-    <pre> nodes; the app's reader concatenates all text nodes
-    back into the original JSON."""
+    """Publish this draft's segs to Telegraph in CHUNKED pages and
+    register them in the JobFix index. The Mini App cannot fetch
+    release job.json (no CORS ACAO on GitHub release assets), so
+    Telegraph is the only loadable store; a full job.json (~120 KB)
+    exceeds Telegraph's ~64 KB page cap, hence chunks of segs
+    (~30 KB JSON each). Index entry shape:
+    {JOB_ID: {"pages": [path, ...], "duration": s, "title": t}}
+    Best-effort: failures logged, never fatal."""
     if not TELEGRAPH_TOKEN:
+        print("jobfix publish skipped: no TELEGRAPH_TOKEN", flush=True)
         return
     try:
-        text = job_path.read_text(encoding="utf-8")
-        nodes = [{"tag": "pre",
-                  "children": [text[i:i + 20000]]}
-                 for i in range(0, len(text), 20000)]
-        r = requests.post(
-            "https://api.telegra.ph/createPage",
-            data={"access_token": TELEGRAPH_TOKEN,
-                  "title": f"Subtitle-JobFix-{JOB_ID}",
-                  "content": json.dumps(nodes, ensure_ascii=False)},
-            headers={"User-Agent": UA}, timeout=30)
-        d = r.json()
-        if not d.get("ok"):
-            print("jobfix createPage failed:", d, flush=True)
-            return
-        path = d["result"]["path"]
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+        segs = job.get("segs") or []
+        chunks, cur, cur_len = [], [], 2
+        for seg in segs:
+            n = len(json.dumps(seg, ensure_ascii=False)) + 1
+            if cur and cur_len + n > 30000:
+                chunks.append(cur); cur, cur_len = [], 2
+            cur.append(seg); cur_len += n
+        if cur or not chunks:
+            chunks.append(cur)
+        pages = []
+        for i, chunk in enumerate(chunks):
+            path = _telegraph_create(
+                f"Subtitle-JobFix-{JOB_ID}-{i}", {"segs": chunk})
+            if not path:
+                print("jobfix publish aborted at chunk", i, flush=True)
+                return
+            pages.append(path)
         idx = {}
         rr = requests.get(
             f"https://api.telegra.ph/getPage/{JOBFIX_INDEX_PATH}",
@@ -366,7 +389,9 @@ def publish_job_telegraph(job_path):
             m = re.search(r"\{.*\}", html.unescape(t), re.S)
             if m:
                 idx = json.loads(m.group(0))
-        idx[JOB_ID] = path
+        idx[JOB_ID] = {"pages": pages,
+                       "duration": job.get("duration"),
+                       "title": job.get("title")}
         content = json.dumps(
             [{"tag": "pre",
               "children": [json.dumps(idx, ensure_ascii=False)]}],
@@ -378,8 +403,9 @@ def publish_job_telegraph(job_path):
                   "title": "Subtitle-JobFix-Index",
                   "content": content},
             headers={"User-Agent": UA}, timeout=30)
-        print("jobfix published:", path,
-              "| index ok:", r2.json().get("ok"), flush=True)
+        print("jobfix published:", len(pages), "pages,",
+              len(segs), "segs | index ok:",
+              r2.json().get("ok"), flush=True)
     except Exception as e:
         print("jobfix publish failed:", e, flush=True)
 
@@ -645,15 +671,15 @@ def make_preview(video, out, duration=None):
     cmd += ["-i", str(video),
             "-vf", "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
                    ":flags=lanczos,setsar=1,"
-                   f"crop={cw}:{ch}:{cx}:{cy},scale=360:640"
+                   f"crop={cw}:{ch}:{cx}:{cy},scale=480:854"
                    ":flags=lanczos,setsar=1",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
-           "-maxrate", "500k", "-bufsize", "1000k"]
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+           "-maxrate", "800k", "-bufsize", "1600k"]
     if has_audio(video):
         cmd += ["-c:a", "aac", "-b:a", "64k"]
     else:
         cmd += ["-an"]
-    cmd += [str(out)]
+    cmd += ["-movflags", "+faststart", str(out)]
     subprocess.run(cmd, check=True)
     return out
 
@@ -1829,7 +1855,7 @@ def main_draft():
     PROG.update(80, "Preview ဖန်တီးနေတယ်")
     preview = WORK / "preview.mp4"
     try:
-        make_preview(video, preview, duration)
+        make_preview(video, preview, min(60, duration))
     except Exception as e:
         fail("Preview ဖန်တီး", e)
     PROG.update(90, "တင်နေတယ်")
