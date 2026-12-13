@@ -2757,6 +2757,90 @@ def main_deliver_test():
                  + ("အောင်တယ် ✓" if ok else "မအောင်ဘူး ✗")))
 
 
+
+# ------------------------------------------- cut / speed segments
+def normalize_segments(raw, duration):
+    """Ticket segments [{start,end,speed,deleted}] -> clean list
+    covering kept ranges only. Speed clamped 0.5-2.0 (atempo range
+    with pitch preserved). Raises ValueError if nothing is kept."""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("no segments")
+    segs = []
+    for s in raw:
+        if not isinstance(s, dict) or s.get("deleted"):
+            continue
+        a = max(0.0, float(s.get("start", 0)))
+        b = min(float(duration), float(s.get("end", 0)))
+        if b - a < 0.1:
+            continue
+        spd = min(2.0, max(0.5, float(s.get("speed", 1) or 1)))
+        segs.append({"start": a, "end": b, "speed": spd})
+    segs.sort(key=lambda s: s["start"])
+    if not segs:
+        raise ValueError("all segments deleted")
+    return segs
+
+
+def segments_changed(raw):
+    return isinstance(raw, list) and bool(raw) and (
+        len(raw) > 1 or any(
+            isinstance(s, dict) and (s.get("deleted") or
+            abs(float(s.get("speed", 1) or 1) - 1) > 0.001)
+            for s in raw))
+
+
+def remap_segs(segs, kept):
+    """Subtitle cues (original timeline) -> new cut/speed timeline.
+    A cue inside a deleted range is dropped; a cue spanning a cut
+    boundary is split into its kept pieces (same text), each timed
+    exactly by that piece's segment speed."""
+    offsets, acc = [], 0.0
+    for k in kept:
+        offsets.append(acc)
+        acc += (k["end"] - k["start"]) / k["speed"]
+    out = []
+    for s in segs:
+        for k, off in zip(kept, offsets):
+            a = max(s["start"], k["start"])
+            b = min(s["end"], k["end"])
+            if b - a < 0.05:
+                continue
+            out.append({**s,
+                        "start": round(off + (a - k["start"]) / k["speed"], 3),
+                        "end": round(off + (b - k["start"]) / k["speed"], 3)})
+    out.sort(key=lambda s: s["start"])
+    return out, acc
+
+
+def build_cut_video(src, kept, out_path):
+    """Kept segments -> one cut+speed-adjusted video: trim/atrim +
+    setpts/atempo per segment, concat. Re-encode (frame-accurate
+    cuts); crf18 superfast keeps quality for the subtitle render
+    pass that follows. Audio pitch preserved via atempo."""
+    audio = has_audio(src)
+    fc, labels = [], []
+    for i, k in enumerate(kept):
+        fc.append(f"[0:v]trim=start={k['start']:.3f}:end={k['end']:.3f},"
+                  f"setpts=(PTS-STARTPTS)/{k['speed']}[v{i}]")
+        labels.append(f"[v{i}]")
+        if audio:
+            fc.append(f"[0:a]atrim=start={k['start']:.3f}:end={k['end']:.3f},"
+                      f"asetpts=PTS-STARTPTS,atempo={k['speed']}[a{i}]")
+            labels.append(f"[a{i}]")
+    n = len(kept)
+    fc.append("".join(labels) +
+              f"concat=n={n}:v=1:a={1 if audio else 0}[vout]" +
+              ("[aout]" if audio else ""))
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+           "-filter_complex", ";".join(fc), "-map", "[vout]"]
+    if audio:
+        cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "128k"]
+    cmd += ["-c:v", "libx264", "-preset", "superfast", "-crf", "18",
+            "-pix_fmt", "yuv420p", str(out_path)]
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
 def main_render():
     if not (TELEGRAPH_TOKEN and EXPORTS_PATH):
         print("TELEGRAPH_TOKEN and EXPORTS_PATH are required in "
@@ -2801,7 +2885,9 @@ def main_render():
     except Exception as e:
         fail("GitHub release", e)
     src_asset = next((a for a in assets
-                      if a["name"].startswith("source")), None)
+                      if a["name"] == "source.mp4"), None) or next(
+        (a for a in assets if a["name"].startswith("source")
+         and a["name"] != "source_cut.mp4"), None)
     if src_asset is None:
         fail("Source ရှာ", "no source* asset in the release")
     # Matrix render range-streams the source from its public release
@@ -2836,21 +2922,54 @@ def main_render():
     # 12.7s to this cap, found 2026-12-10). Render to full_dur.
     segs = _clean_segs(_split_long_segs(segs))
     print(f"render segs cleaned: {len(segs)}", flush=True)
+    # CapCut-style cut/speed segments from the editor ticket. Any
+    # failure falls back to the uncut render — never lose an export.
+    local_cut = None
+    if segments_changed(entry.get("segments")):
+        orig = (segs, duration, src_url, src_asset["name"])
+        try:
+            PROG.update(15, "အပိုင်းတွေ ဖြတ်/ဆန့် နေတယ်")
+            src_local = WORK / src_asset["name"]
+            download_asset(src_asset, src_local)
+            _, _, full_dur = ffprobe(src_local)
+            kept = normalize_segments(entry["segments"],
+                                      duration or full_dur)
+            new_segs, new_dur = remap_segs(segs, kept)
+            if not new_segs:
+                raise ValueError("no cues left after cut")
+            cut_path = WORK / "source_cut.mp4"
+            build_cut_video(src_local, kept, cut_path)
+            _, _, cut_dur = ffprobe(cut_path)
+            cut_url = upload_asset(rel, cut_path, "video/mp4")
+            segs = _clean_segs(new_segs)
+            duration = cut_dur
+            src_url = cut_url
+            local_cut = cut_path
+            print(f"cut applied: {len(kept)} kept segments, "
+                  f"{full_dur:.1f}s -> {cut_dur:.1f}s "
+                  f"(expected {new_dur:.1f}s), {len(segs)} cues",
+                  flush=True)
+        except Exception as e:
+            print("cut step failed, rendering uncut:", e, flush=True)
+            segs, duration, src_url = orig[0], orig[1], orig[2]
+            local_cut = None
     srt_path = WORK / "subtitles.srt"
     srt_path.write_text(build_srt(segs), encoding="utf-8")
     render_cb = lambda f: PROG.update(20 + 70 * f,
                                       "ဗီဒီယို ဖန်တီးနေတယ်")
-    out = render_matrix(src_url, src_asset["name"], segs, cfg,
-                        duration, render_cb, rel)
+    out = render_matrix(src_url,
+                        "source_cut.mp4" if local_cut else src_asset["name"],
+                        segs, cfg, duration, render_cb, rel)
     if out is None:
         # Fallback: original single-runner render, source downloaded
         # in full exactly as before the matrix existed.
         print("render: local single-runner path", flush=True)
-        video = WORK / src_asset["name"]
-        try:
-            download_asset(src_asset, video)
-        except Exception as e:
-            fail("Source ဒေါင်းလုပ်", e)
+        video = local_cut or (WORK / src_asset["name"])
+        if not local_cut:
+            try:
+                download_asset(src_asset, video)
+            except Exception as e:
+                fail("Source ဒေါင်းလုပ်", e)
         _, _, full_dur = ffprobe(video)
         duration = min(full_dur, duration) if duration else full_dur
         try:
