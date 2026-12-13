@@ -34,8 +34,10 @@ jobs:
       - name: fetch
         run: |
           curl -sL -o align_input.json "https://github.com/${{ github.repository }}/releases/download/job-${{ inputs.job_id }}/align_input.json"
-          curl -sL -o source.mp4 "https://github.com/${{ github.repository }}/releases/download/job-${{ inputs.job_id }}/source.mp4"
-          ls -la align_input.json source.mp4
+          MEDIA=$(python3 -c "import json; print(json.load(open('align_input.json')).get('media', 'source.mp4'))")
+          echo "align media: $MEDIA"
+          curl -sL -o "$MEDIA" "https://github.com/${{ github.repository }}/releases/download/job-${{ inputs.job_id }}/$MEDIA"
+          ls -la align_input.json "$MEDIA"
       - name: align chunk
         run: python scicom_chunk.py ${{ matrix.chunk }}
       - name: upload result
