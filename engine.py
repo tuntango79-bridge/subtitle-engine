@@ -1765,6 +1765,112 @@ def build_caption_cues(data, ivs):
     return cues
 
 
+# ------------------------------------------------- Scicom word alignment
+def _split_long_segs(segs, max_my=10):
+    """Split cues with >max_my Burmese words into proportional parts
+    (en/my/time split by word count) so no cue renders as a wall."""
+    out = []
+    for s in segs:
+        mw = s["my"].split(); ew = s["en"].split()
+        if len(mw) <= max_my:
+            out.append(s); continue
+        n = (len(mw) + max_my - 1) // max_my
+        for k in range(n):
+            a, b = k * len(mw) // n, (k + 1) * len(mw) // n
+            ea, eb = k * len(ew) // n, (k + 1) * len(ew) // n
+            t0 = s["start"] + (s["end"] - s["start"]) * k / n
+            t1 = s["start"] + (s["end"] - s["start"]) * (k + 1) / n
+            out.append({**s, "my": " ".join(mw[a:b]),
+                        "en": " ".join(ew[ea:eb]),
+                        "start": round(t0, 3), "end": round(t1 - 0.05, 3)})
+    return out
+
+
+def _cap_overlaps(segs):
+    for i in range(len(segs) - 1):
+        if segs[i]["end"] > segs[i + 1]["start"] - 0.05:
+            segs[i]["end"] = round(segs[i + 1]["start"] - 0.05, 3)
+    return segs
+
+
+def align_segs_scicom(video, segs):
+    """Word-by-word forced alignment (Scicom Whisper-Large-V3-Turbo),
+    the proven manual method, now automatic in draft: 12 chunks with
+    boundaries from the draft segs, +0.39s perceptual offset, cue
+    start = first word, end = max(last word, start+0.8), overlap cap
+    next-0.05, split cues >10 MY words. Any failure returns the
+    original segs unchanged — alignment must never kill a draft."""
+    if os.environ.get("SKIP_ALIGN") or not segs:
+        return segs
+    try:
+        import soundfile as sf
+        from huggingface_hub import snapshot_download
+        PROG.update(71, "စကားလုံး အချိန် ညှိနေတယ်")
+        path = snapshot_download(
+            "Scicom-intl/Where-Words-Begin-and-End-"
+            "Whisper-Large-V3-Turbo-Long")
+        sys.path.insert(0, path)
+        from align import ForcedAligner
+        fa = ForcedAligner(path, device="cpu")
+        nch = 12
+        per = (len(segs) + nch - 1) // nch
+        words = []
+        for chunk in range(nch):
+            part = segs[chunk * per:(chunk + 1) * per]
+            if not part:
+                break
+            t0 = max(0, part[0]["start"] - 2)
+            t1 = part[-1]["end"] + 2
+            wav = WORK / f"align_chunk{chunk}.wav"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-ss", str(t0),
+                 "-to", str(t1), "-i", str(video), "-vn", "-ac", "1",
+                 "-ar", "16000", str(wav)], check=True)
+            audio, _sr = sf.read(str(wav))
+            text = " ".join(s["en"] for s in part)
+            out = fa.align(audio, text)
+            words += [{"word": w["word"],
+                       "start": w["start"] + t0 + 0.39,
+                       "end": w["end"] + t0 + 0.39} for w in out]
+            PROG.update(71 + 8 * (chunk + 1) / nch,
+                        "စကားလုံး အချိန် ညှိနေတယ်")
+            print(f"align chunk {chunk}: {len(out)} words", flush=True)
+        # map aligned words back to cues by text sequence
+        def norm(w):
+            return re.sub(r"[^a-z0-9]", "", w.lower())
+        exp = []
+        for i, s in enumerate(segs):
+            for w in s["en"].split():
+                exp.append((norm(w), i))
+        j = 0; cw = {}
+        for ew, ci in exp:
+            for k in range(j, min(j + 6, len(words))):
+                if norm(words[k]["word"]) == ew:
+                    cw.setdefault(ci, []).append(words[k])
+                    j = k + 1
+                    break
+        print(f"align: {len(words)} words, {len(cw)}/{len(segs)} "
+              f"cues matched", flush=True)
+        if len(cw) < len(segs) * 0.5:
+            print("align: too few cues matched — keeping original "
+                  "times", flush=True)
+            return segs
+        new = [dict(s) for s in segs]
+        for i, s in enumerate(new):
+            if i in cw:
+                ns = cw[i][0]["start"]; ne = cw[i][-1]["end"]
+                s["start"] = round(ns, 3)
+                s["end"] = round(max(ne, ns + 0.8), 3)
+        new = _cap_overlaps(new)
+        new = _split_long_segs(new)
+        new = _cap_overlaps(new)
+        print(f"align done: {len(segs)} -> {len(new)} segs", flush=True)
+        return new
+    except Exception as e:
+        print("align skipped (keeping original times):", e, flush=True)
+        return segs
+
+
 def main_draft():
     if not SRC_URL or not CHAT_ID:
         print("SRC_URL and CHAT_ID are required", flush=True)
@@ -1847,6 +1953,7 @@ def main_draft():
     except Exception as e:
         fail("ဘာသာပြန်", e)
     PROG.update(70, "ဘာသာပြန်ပြီး")
+    segs = align_segs_scicom(video, segs)
     job_path = WORK / "job.json"
     job_path.write_text(json.dumps(
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
