@@ -12,10 +12,11 @@ import soundfile as sf
 from huggingface_hub import snapshot_download
 
 chunk = int(sys.argv[1])
-nch = 12
+nch = 24
 data = json.load(open("align_input.json"))
 segs = data["segs"]
-offset = float(data.get("offset", 0.29))
+offset = float(data.get("offset", 0.19))
+nch = int(data.get("nch", nch))
 per = (len(segs) + nch - 1) // nch
 part = segs[chunk * per:(chunk + 1) * per]
 if not part:
