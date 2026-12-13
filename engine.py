@@ -1851,6 +1851,46 @@ def _cap_overlaps(segs):
     return segs
 
 
+
+# Parallel Scicom alignment: 12 chunks over 4 worker processes, model
+# loaded once per worker (sequential align took hours at 74%/1h).
+# 1 torch thread per worker so 4 workers don't oversubscribe the
+# 4-vCPU runner. Parent never loads the model on the parallel path.
+_FA = None
+
+
+def _align_init(model_path):
+    global _FA
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    try:
+        import torch
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
+    sys.path.insert(0, model_path)
+    from align import ForcedAligner
+    _FA = ForcedAligner(model_path, device="cpu")
+
+
+def _align_chunk(task):
+    """One chunk: extract 16kHz wav, align, return (chunk, words)
+    with times already shifted to global +0.39 perceptual offset."""
+    import soundfile as sf
+    chunk, video, t0, t1, text = task
+    wav = WORK / f"align_chunk{chunk}.wav"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-ss", str(t0),
+         "-to", str(t1), "-i", str(video), "-vn", "-ac", "1",
+         "-ar", "16000", str(wav)], check=True)
+    audio, _sr = sf.read(str(wav))
+    out = _FA.align(audio, text)
+    return chunk, [{"word": w["word"],
+                    "start": w["start"] + t0 + 0.39,
+                    "end": w["end"] + t0 + 0.39} for w in out]
+
+
 def align_segs_scicom(video, segs):
     """Word-by-word forced alignment (Scicom Whisper-Large-V3-Turbo),
     the proven manual method, now automatic in draft: 12 chunks with
@@ -1862,38 +1902,59 @@ def align_segs_scicom(video, segs):
     if os.environ.get("SKIP_ALIGN") or not segs:
         return segs
     try:
-        import soundfile as sf
         from huggingface_hub import snapshot_download
         PROG.update(71, "စကားလုံး အချိန် ညှိနေတယ်")
         path = snapshot_download(
             "Scicom-intl/Where-Words-Begin-and-End-"
             "Whisper-Large-V3-Turbo-Long")
-        sys.path.insert(0, path)
-        from align import ForcedAligner
-        fa = ForcedAligner(path, device="cpu")
         nch = 12
         per = (len(segs) + nch - 1) // nch
-        words = []
+        tasks = []
         for chunk in range(nch):
             part = segs[chunk * per:(chunk + 1) * per]
             if not part:
                 break
-            t0 = max(0, part[0]["start"] - 2)
-            t1 = part[-1]["end"] + 2
-            wav = WORK / f"align_chunk{chunk}.wav"
-            subprocess.run(
-                ["ffmpeg", "-v", "error", "-y", "-ss", str(t0),
-                 "-to", str(t1), "-i", str(video), "-vn", "-ac", "1",
-                 "-ar", "16000", str(wav)], check=True)
-            audio, _sr = sf.read(str(wav))
-            text = " ".join(s["en"] for s in part)
-            out = fa.align(audio, text)
-            words += [{"word": w["word"],
-                       "start": w["start"] + t0 + 0.39,
-                       "end": w["end"] + t0 + 0.39} for w in out]
-            PROG.update(71 + 8 * (chunk + 1) / nch,
-                        "စကားလုံး အချိန် ညှိနေတယ်")
-            print(f"align chunk {chunk}: {len(out)} words", flush=True)
+            tasks.append((chunk, str(video),
+                          max(0, part[0]["start"] - 2),
+                          part[-1]["end"] + 2,
+                          " ".join(s["en"] for s in part)))
+        nworkers = max(1, min(
+            int(os.environ.get("ALIGN_WORKERS", "4")),
+            os.cpu_count() or 1, len(tasks)))
+        results = {}
+        try:
+            if nworkers == 1:
+                raise RuntimeError("single worker requested")
+            print(f"align: {len(tasks)} chunks over {nworkers} "
+                  f"workers", flush=True)
+            with Pool(nworkers, initializer=_align_init,
+                      initargs=(path,)) as pool:
+                done = 0
+                for chunk, cwords in pool.imap_unordered(
+                        _align_chunk, tasks):
+                    results[chunk] = cwords
+                    done += 1
+                    PROG.update(71 + 8 * done / len(tasks),
+                                "စကားလုံး အချိန် ညှိနေတယ်")
+                    print(f"align chunk {chunk}: {len(cwords)} words "
+                          f"({done}/{len(tasks)})", flush=True)
+        except Exception as e:
+            # Parallel path failed (pool/model-per-worker): fall back
+            # to the original sequential aligner, same results.
+            print("align parallel failed, sequential fallback:", e,
+                  flush=True)
+            results = {}
+            _align_init(path)
+            for i, task in enumerate(tasks):
+                chunk, cwords = _align_chunk(task)
+                results[chunk] = cwords
+                PROG.update(71 + 8 * (i + 1) / len(tasks),
+                            "စကားလုံး အချိန် ညှိနေတယ်")
+                print(f"align chunk {chunk}: {len(cwords)} words",
+                      flush=True)
+        words = []
+        for chunk in sorted(results):
+            words += results[chunk]
         # map aligned words back to cues by text sequence
         def norm(w):
             return re.sub(r"[^a-z0-9]", "", w.lower())
