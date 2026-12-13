@@ -1820,7 +1820,7 @@ def _split_long_segs(segs, max_my=7):
             ea, eb = k * len(ew) // n, (k + 1) * len(ew) // n
             if len(wt) == len(ew) and eb > ea:
                 t0 = wt[ea][0]
-                t1 = max(wt[eb - 1][1], t0 + 0.8)
+                t1 = wt[eb - 1][1] + 0.25
             else:
                 t0 = s["start"] + (s["end"] - s["start"]) * k / n
                 t1 = s["start"] + (s["end"] - s["start"]) * (k + 1) / n
@@ -1831,6 +1831,17 @@ def _split_long_segs(segs, max_my=7):
                          "end": round(t1 - 0.05, 3)})
             out.append(part)
     return out
+
+
+def _cap_duration(segs):
+    """Never linger into silence: max 0.45s/MY word + 0.6s."""
+    for s in segs:
+        cap = s["start"] + 0.45 * max(1, len(s["my"].split())) + 0.6
+        if s["end"] > cap:
+            s["end"] = round(cap, 3)
+        if s["end"] < s["start"] + 0.4:
+            s["end"] = round(s["start"] + 0.4, 3)
+    return segs
 
 
 def _cap_overlaps(segs):
@@ -1908,11 +1919,11 @@ def align_segs_scicom(video, segs):
             if i in cw:
                 ns = cw[i][0]["start"]; ne = cw[i][-1]["end"]
                 s["start"] = round(ns, 3)
-                s["end"] = round(max(ne, ns + 0.8), 3)
+                s["end"] = round(min(ne + 0.25, ns + 0.45 * max(1, len(s["my"].split())) + 0.6), 3)
                 s["_wt"] = [(w["start"], w["end"]) for w in cw[i]]
-        new = _cap_overlaps(new)
+        new = _cap_overlaps(_cap_duration(new))
         new = _split_long_segs(new)
-        new = _cap_overlaps(new)
+        new = _cap_overlaps(_cap_duration(new))
         print(f"align done: {len(segs)} -> {len(new)} segs", flush=True)
         return new
     except Exception as e:
@@ -2005,7 +2016,7 @@ def main_draft():
     segs = align_segs_scicom(video, segs)
     # Split long/merged cues on EVERY draft, aligned or not
     # (idempotent after alignment: already <=7 MY words).
-    segs = _cap_overlaps(_split_long_segs(segs))
+    segs = _cap_overlaps(_cap_duration(_split_long_segs(segs)))
     job_path = WORK / "job.json"
     job_path.write_text(json.dumps(
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
