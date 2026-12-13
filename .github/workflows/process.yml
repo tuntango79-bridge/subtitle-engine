@@ -48,6 +48,12 @@ jobs:
         run: |
           pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
           pip install --quiet transformers safetensors soundfile huggingface_hub
+      - name: Cache HF align model (draft only)
+        if: inputs.mode == 'draft'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: scicom-v1
       - name: Run subtitle engine
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
