@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """One matrix chunk of Scicom word alignment.
 
-Reads align_input.json + source.mp4 in cwd (fetched by the workflow
-from release job-<JOB_ID>), aligns chunk N of 12, writes
-align_words_<N>.json. Offset comes from align_input.json so it can
-never drift from the engine's perceptual offset.
+Reads align_input.json + the media file it names in cwd (fetched by
+the workflow from release job-<JOB_ID>): normally align_audio.ogg
+(32k mono opus — alignment only needs the voice, and 24 runners
+downloading the full source.mp4 was pure waste), falling back to
+source.mp4 for older jobs / when the engine could not make the
+audio. Aligns chunk N, writes align_words_<N>.json. Offset comes
+from align_input.json so it can never drift from the engine's
+perceptual offset.
 """
 import json, os, subprocess, sys
 
@@ -25,9 +29,13 @@ if not part:
     sys.exit(0)
 t0 = max(0, part[0]["start"] - 2)
 t1 = part[-1]["end"] + 2
+media = data.get("media") or (
+    "align_audio.ogg" if os.path.exists("align_audio.ogg")
+    else "source.mp4")
+print("align media:", media)
 subprocess.run(
     ["ffmpeg", "-v", "error", "-y", "-ss", str(t0), "-to", str(t1),
-     "-i", "source.mp4", "-vn", "-ac", "1", "-ar", "16000",
+     "-i", media, "-vn", "-ac", "1", "-ar", "16000",
      "chunk.wav"], check=True)
 path = snapshot_download(
     "Scicom-intl/Where-Words-Begin-and-End-Whisper-Large-V3-Turbo-Long")
