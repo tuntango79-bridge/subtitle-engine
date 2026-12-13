@@ -337,14 +337,15 @@ def _telegraph_create(title, payload):
     return d["result"]["path"]
 
 
-def publish_job_telegraph(job_path):
+def publish_job_telegraph(job_path, previews=None, preview_chunk_s=300):
     """Publish this draft's segs to Telegraph in CHUNKED pages and
     register them in the JobFix index. The Mini App cannot fetch
     release job.json (no CORS ACAO on GitHub release assets), so
     Telegraph is the only loadable store; a full job.json (~120 KB)
     exceeds Telegraph's ~64 KB page cap, hence chunks of segs
     (~30 KB JSON each). Index entry shape:
-    {JOB_ID: {"pages": [path, ...], "duration": s, "title": t}}
+    {JOB_ID: {"pages": [path, ...], "duration": s, "title": t,
+              "previews": [url, ...], "preview_chunk_s": 300}}
     Best-effort: failures logged, never fatal."""
     if not TELEGRAPH_TOKEN:
         print("jobfix publish skipped: no TELEGRAPH_TOKEN", flush=True)
@@ -391,7 +392,9 @@ def publish_job_telegraph(job_path):
                 idx = json.loads(m.group(0))
         idx[JOB_ID] = {"pages": pages,
                        "duration": job.get("duration"),
-                       "title": job.get("title")}
+                       "title": job.get("title"),
+                       "previews": previews or [],
+                       "preview_chunk_s": preview_chunk_s}
         content = json.dumps(
             [{"tag": "pre",
               "children": [json.dumps(idx, ensure_ascii=False)]}],
@@ -651,11 +654,13 @@ def has_audio(path):
     return bool(out.strip())
 
 
-def make_preview(video, out, duration=None):
-    """Small editor preview: same 9:16 centre-crop as the final
-    render, scaled to 360x640, crf 30, ~500 kbps cap, aac 64k audio
-    when the source has any. duration caps the preview (a 60 s sample
-    draft must not transcode the whole source)."""
+PREVIEW_CHUNK_S = 300
+
+
+def make_preview(video, out, duration=None, start=0):
+    """Editor preview chunk: same 9:16 centre-crop as the final
+    render, 480x854, crf 28, 800 kbps cap, aac 64k audio when the
+    source has any. start/duration select the chunk window."""
     sw, sh, _ = ffprobe(video)
     sar = probe_sar(video)
     nw = max(2, int(sw * sar) // 2 * 2)
@@ -666,6 +671,8 @@ def make_preview(video, out, duration=None):
         cw, ch = nw, int(nw * 16 / 9)
     cx, cy = (nw - cw) // 2, (nh - ch) // 2
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if start:
+        cmd += ["-ss", str(start)]
     if duration:
         cmd += ["-t", str(duration)]
     cmd += ["-i", str(video),
@@ -682,6 +689,24 @@ def make_preview(video, out, duration=None):
     cmd += ["-movflags", "+faststart", str(out)]
     subprocess.run(cmd, check=True)
     return out
+
+
+def make_previews(video, duration):
+    """Full-length editor preview as 300 s chunks:
+    preview_0.mp4, preview_1.mp4, ... covering [0, duration).
+    Returns the list of chunk paths in order."""
+    import math
+    n = max(1, math.ceil(duration / PREVIEW_CHUNK_S))
+    paths = []
+    for i in range(n):
+        start = i * PREVIEW_CHUNK_S
+        out = WORK / f"preview_{i}.mp4"
+        make_preview(video, out, min(PREVIEW_CHUNK_S, duration - start),
+                     start=start)
+        paths.append(out)
+        PROG.update(80 + int(9 * (i + 1) / n),
+                    f"Preview ဖန်တီးနေတယ် ({i + 1}/{n})")
+    return paths
 
 
 # ------------------------------------------------------------------ ASR
@@ -1970,29 +1995,33 @@ def main_draft():
          "duration": duration, "sample": bool(cfg.get("sample")),
          "segs": segs}, ensure_ascii=False), encoding="utf-8")
     PROG.update(80, "Preview ဖန်တီးနေတယ်")
-    preview = WORK / "preview.mp4"
     try:
-        make_preview(video, preview, min(60, duration))
+        previews = make_previews(video, duration)
     except Exception as e:
         fail("Preview ဖန်တီး", e)
     PROG.update(90, "တင်နေတယ်")
     if os.environ.get("SKIP_UPLOAD"):
         print(f"SKIP_UPLOAD: local draft at {WORK} "
-              f"(preview={preview}, job={job_path})", flush=True)
+              f"(previews={previews}, job={job_path})", flush=True)
         print("DRAFT DONE local", flush=True)
         return
     try:
         rel = gh_release(title)
         upload_asset(rel, video, "video/mp4")
-        preview_url = upload_asset(rel, preview, "video/mp4")
+        preview_urls = [upload_asset(rel, pv, "video/mp4")
+                        for pv in previews]
+        preview_url = preview_urls[0] if preview_urls else None
         upload_asset(rel, job_path, "application/json")
         gh_put_job_json(job_path)
-        publish_job_telegraph(job_path)
+        publish_job_telegraph(job_path, preview_urls, PREVIEW_CHUNK_S)
     except Exception as e:
         fail("GitHub သို့ တင်", e)
     PROG.update(98, "တင်ပြီးပြီ")
     telegraph_upsert_status({"title": title, "stage": "draft",
                              "pct": 100, "preview": preview_url,
+                             "previews": preview_urls,
+                             "preview_chunk_s": PREVIEW_CHUNK_S,
+                             "duration": duration,
                              "result": None, "chat_id": CHAT_ID})
     done_text = "Draft ရပြီ ✓ App မှာ ဖွင့်ပြီး ပြင်လို့ရပြီ"
     if PROG.mid:
