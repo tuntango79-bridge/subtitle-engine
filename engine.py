@@ -1801,23 +1801,35 @@ def build_caption_cues(data, ivs):
 
 
 # ------------------------------------------------- Scicom word alignment
-def _split_long_segs(segs, max_my=10):
-    """Split cues with >max_my Burmese words into proportional parts
-    (en/my/time split by word count) so no cue renders as a wall."""
+def _split_long_segs(segs, max_my=7):
+    """Split cues with >max_my Burmese words so no cue renders as a
+    wall / merged line. When aligned EN word times are attached
+    (_wt, from align_segs_scicom) each part takes the exact start
+    of its first EN word and end of its last; otherwise en/my/time
+    split proportionally by word count. _wt never leaves here."""
     out = []
     for s in segs:
         mw = s["my"].split(); ew = s["en"].split()
         if len(mw) <= max_my:
-            out.append(s); continue
+            out.append({k: v for k, v in s.items() if k != "_wt"})
+            continue
+        wt = s.get("_wt") or []
         n = (len(mw) + max_my - 1) // max_my
         for k in range(n):
             a, b = k * len(mw) // n, (k + 1) * len(mw) // n
             ea, eb = k * len(ew) // n, (k + 1) * len(ew) // n
-            t0 = s["start"] + (s["end"] - s["start"]) * k / n
-            t1 = s["start"] + (s["end"] - s["start"]) * (k + 1) / n
-            out.append({**s, "my": " ".join(mw[a:b]),
-                        "en": " ".join(ew[ea:eb]),
-                        "start": round(t0, 3), "end": round(t1 - 0.05, 3)})
+            if len(wt) == len(ew) and eb > ea:
+                t0 = wt[ea][0]
+                t1 = max(wt[eb - 1][1], t0 + 0.8)
+            else:
+                t0 = s["start"] + (s["end"] - s["start"]) * k / n
+                t1 = s["start"] + (s["end"] - s["start"]) * (k + 1) / n
+            part = {k2: v for k2, v in s.items() if k2 != "_wt"}
+            part.update({"my": " ".join(mw[a:b]),
+                         "en": " ".join(ew[ea:eb]),
+                         "start": round(t0, 3),
+                         "end": round(t1 - 0.05, 3)})
+            out.append(part)
     return out
 
 
@@ -1833,7 +1845,8 @@ def align_segs_scicom(video, segs):
     the proven manual method, now automatic in draft: 12 chunks with
     boundaries from the draft segs, +0.39s perceptual offset, cue
     start = first word, end = max(last word, start+0.8), overlap cap
-    next-0.05, split cues >10 MY words. Any failure returns the
+    next-0.05, split cues >7 MY words (parts timed by
+    their aligned EN words). Any failure returns the
     original segs unchanged — alignment must never kill a draft."""
     if os.environ.get("SKIP_ALIGN") or not segs:
         return segs
@@ -1896,6 +1909,7 @@ def align_segs_scicom(video, segs):
                 ns = cw[i][0]["start"]; ne = cw[i][-1]["end"]
                 s["start"] = round(ns, 3)
                 s["end"] = round(max(ne, ns + 0.8), 3)
+                s["_wt"] = [(w["start"], w["end"]) for w in cw[i]]
         new = _cap_overlaps(new)
         new = _split_long_segs(new)
         new = _cap_overlaps(new)
@@ -1989,6 +2003,9 @@ def main_draft():
         fail("ဘာသာပြန်", e)
     PROG.update(70, "ဘာသာပြန်ပြီး")
     segs = align_segs_scicom(video, segs)
+    # Split long/merged cues on EVERY draft, aligned or not
+    # (idempotent after alignment: already <=7 MY words).
+    segs = _cap_overlaps(_split_long_segs(segs))
     job_path = WORK / "job.json"
     job_path.write_text(json.dumps(
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
