@@ -26,9 +26,9 @@ edited values, upload output.mp4 + subtitles.srt to the same release,
 status page upserted to stage "done".
 """
 import base64, codecs, difflib, glob, html, json, os, re, subprocess
-import sys, time, urllib.parse, uuid
+import sys, threading, time, urllib.parse, uuid
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from multiprocessing import Pool
 import pathlib
 
@@ -733,7 +733,7 @@ def make_preview(video, out, duration=None, start=0):
                    ":flags=lanczos,setsar=1,"
                    f"crop={cw}:{ch}:{cx}:{cy},scale=480:854"
                    ":flags=lanczos,setsar=1",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
            "-maxrate", "800k", "-bufsize", "1600k"]
     if has_audio(video):
         cmd += ["-c:a", "aac", "-b:a", "64k"]
@@ -744,7 +744,7 @@ def make_preview(video, out, duration=None, start=0):
     return out
 
 
-def make_previews(video, duration):
+def make_previews(video, duration, quiet=False):
     """Full-length editor preview as 300 s chunks:
     preview_0.mp4, preview_1.mp4, ... covering [0, duration).
     Returns the list of chunk paths in order."""
@@ -764,8 +764,9 @@ def make_previews(video, duration):
         for fut in [ex.submit(one, i) for i in range(n)]:
             fut.result()
             done += 1
-            PROG.update(80 + int(9 * done / n),
-                        f"Preview ဖန်တီးနေတယ် ({done}/{n})")
+            if not quiet:
+                PROG.update(80 + int(9 * done / n),
+                            f"Preview ဖန်တီးနေတယ် ({done}/{n})")
     return paths
 
 
@@ -786,11 +787,15 @@ def groq_transcribe(wav_path):
 
 
 def transcribe(wav, duration, cb):
+    """Groq ASR over 240 s chunks, 8 chunks in parallel (network-bound;
+    sequential chunks wasted most of the draft time on a long video).
+    Chunk order, retries and timestamps are unchanged; cb is only ever
+    called from the main thread as chunks complete."""
     chunks_dir = WORK / "chunks"
     chunks_dir.mkdir(exist_ok=True)
     n = max(1, int(duration // CHUNK_S) + (1 if duration % CHUNK_S > 1 else 0))
-    segs, words = [], []
-    for i in range(n):
+
+    def one(i):
         a = i * CHUNK_S
         part_wav = chunks_dir / f"c{i:03d}.wav"
         # Always re-split: reusing a previous job's chunk (same name,
@@ -808,14 +813,28 @@ def transcribe(wav, duration, cb):
             except Exception:
                 if attempt == 2:
                     raise
-                time.sleep(10 * (attempt + 1))
+                # slightly longer backoff than the sequential version:
+                # 8 parallel callers can trip Groq's per-minute limit
+                time.sleep(15 * (attempt + 1))
+        return i, a, data
+
+    results = [None] * n
+    done = 0
+    with ThreadPoolExecutor(max_workers=min(8, n)) as ex:
+        futs = [ex.submit(one, i) for i in range(n)]
+        for fut in as_completed(futs):
+            i, a, data = fut.result()
+            results[i] = (a, data)
+            done += 1
+            cb(done / n)
+    segs, words = [], []
+    for a, data in results:
         for s in data.get("segments", []):
             segs.append({"start": s["start"] + a, "end": s["end"] + a,
                          "text": s["text"]})
         for w in data.get("words", []):
             words.append({"word": w["word"], "start": w["start"] + a,
                           "end": w["end"] + a})
-        cb((i + 1) / n)
     return {"segments": segs, "words": words}
 
 
@@ -1071,7 +1090,7 @@ def gemini_translate(lines, system_text, ckpt_rel=None):
                     out[idx] = v
             print(f"translation checkpoint: {len(done)} lines "
                   f"already done", flush=True)
-    # 100-line batches, 6 in parallel across the key projects:
+    # 100-line batches, 10 in parallel across the key projects:
     # sequential 50-line batches took ~13.5 min for one video
     # (2026-12-13); parallel mega-batches target ~2-3 min.
     B = 100
@@ -1089,7 +1108,7 @@ def gemini_translate(lines, system_text, ckpt_rel=None):
 
     failed = []
     if todo:
-        with ThreadPoolExecutor(max_workers=6) as ex:
+        with ThreadPoolExecutor(max_workers=10) as ex:
             for item, fut in [(it, ex.submit(run_batch, it))
                               for it in todo]:
                 try:
@@ -1447,7 +1466,7 @@ def render(video, segs, cfg, duration, cb):
         for p, _, _ in win_pngs:
             inputs += ["-i", str(p)]
         fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
-              ":flags=lanczos,setsar=1,hqdn3d=1.5:1.5:3:3,"
+              ":flags=lanczos,setsar=1,"
               f"crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,"
               "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
         base = "[v0]"
@@ -1466,7 +1485,7 @@ def render(video, segs, cfg, duration, cb):
                ["-filter_complex", ";".join(fc), "-map", base])
         if audio:
             cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "96k"]
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+        cmd += ["-c:v", "libx264", "-preset", "superfast", "-crf", "21",
                 "-maxrate", MAXRATE,
                 "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
                 "-pix_fmt", "yuv420p", str(part)]
@@ -2006,25 +2025,49 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
         rel = gh_release(JOB_ID)
         # clear stale results from an earlier attempt
         for a in list_assets(rel):
-            if a["name"].startswith("align_words_"):
+            if (a["name"].startswith("align_words_")
+                    or a["name"] == "align_audio.ogg"):
                 delete_asset(a["id"])
+        # Alignment only needs the voice: upload 32k mono opus
+        # (~8.5 MB for 35 min, ~36 MB for 2.5 h) instead of the full
+        # source.mp4 (285 MB for 35 min) that every one of the 24
+        # matrix runners then had to download. Fall back to the full
+        # source if the audio encode/upload fails for any reason.
+        media_name = None
+        try:
+            audio_path = WORK / "align_audio.ogg"
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
+                 "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus",
+                 "-b:a", "32k", "-compression_level", "5",
+                 str(audio_path)], check=True)
+            upload_asset(rel, audio_path, "audio/ogg")
+            media_name = "align_audio.ogg"
+            print(f"align matrix: audio uploaded "
+                  f"({audio_path.stat().st_size // 1024} KB)",
+                  flush=True)
+        except Exception as e:
+            print("align audio failed, falling back to source.mp4:",
+                  e, flush=True)
+        if media_name is None:
+            src = pathlib.Path(video)
+            if src.name != "source.mp4":
+                dst = WORK / "source.mp4"
+                if not dst.exists():
+                    try:
+                        os.link(src, dst)
+                    except OSError:
+                        import shutil
+                        shutil.copyfile(src, dst)
+                src = dst
+            upload_asset(rel, src, "video/mp4")
+            media_name = "source.mp4"
         inp = WORK / "align_input.json"
         inp.write_text(json.dumps(
-            {"offset": 0.19, "nch": nch,
+            {"offset": 0.19, "nch": nch, "media": media_name,
              "segs": [{"start": s["start"], "end": s["end"],
                        "en": s["en"]} for s in segs]},
             ensure_ascii=False), encoding="utf-8")
-        src = pathlib.Path(video)
-        if src.name != "source.mp4":
-            dst = WORK / "source.mp4"
-            if not dst.exists():
-                try:
-                    os.link(src, dst)
-                except OSError:
-                    import shutil
-                    shutil.copyfile(src, dst)
-            src = dst
-        upload_asset(rel, src, "video/mp4")
         upload_asset(rel, inp, "application/json")
         r = requests.post(
             f"https://api.github.com/repos/{GH_REPO}/actions/"
@@ -2039,7 +2082,7 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
         deadline = time.time() + timeout_s
         found = {}
         while time.time() < deadline:
-            time.sleep(20)
+            time.sleep(10)
             assets = {a["name"]: a for a in list_assets(rel)}
             got = want & set(assets)
             PROG.update(71 + 8 * len(got) / nch,
@@ -2205,6 +2248,23 @@ def main_draft():
     duration = min(duration, full_dur)
     if resumed and ckpt.get("duration"):
         duration = min(float(ckpt["duration"]), full_dur)
+    # Preview encode is CPU work; ASR/translation/alignment are
+    # network/remote work. Run previews in a background thread from
+    # here so they overlap those stages instead of adding their own
+    # serial stage after alignment. quiet=True keeps PROG updates
+    # single-threaded (main thread only); errors are re-raised at
+    # the join point below, exactly where previews used to run.
+    preview_box = {}
+
+    def _preview_bg():
+        try:
+            preview_box["paths"] = make_previews(video, duration,
+                                                 quiet=True)
+        except Exception as e:
+            preview_box["error"] = e
+
+    preview_thread = threading.Thread(target=_preview_bg, daemon=True)
+    preview_thread.start()
     data = None
     if not resumed:
         wav = WORK / "audio.wav"
@@ -2266,10 +2326,10 @@ def main_draft():
          "duration": duration, "sample": bool(cfg.get("sample")),
          "segs": segs}, ensure_ascii=False), encoding="utf-8")
     PROG.update(80, "Preview ဖန်တီးနေတယ်")
-    try:
-        previews = make_previews(video, duration)
-    except Exception as e:
-        fail("Preview ဖန်တီး", e)
+    preview_thread.join()
+    if "error" in preview_box:
+        fail("Preview ဖန်တီး", preview_box["error"])
+    previews = preview_box["paths"]
     PROG.update(90, "တင်နေတယ်")
     if os.environ.get("SKIP_UPLOAD"):
         print(f"SKIP_UPLOAD: local draft at {WORK} "
@@ -2278,11 +2338,19 @@ def main_draft():
         return
     try:
         rel = gh_release(title)
-        upload_asset(rel, video, "video/mp4")
-        preview_urls = [upload_asset(rel, pv, "video/mp4")
-                        for pv in previews]
+        # Uploads are network-bound and independent (distinct asset
+        # names): 4 at once instead of source, then every preview
+        # chunk, then job.json strictly one after another.
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            src_fut = ex.submit(upload_asset, rel, video, "video/mp4")
+            pv_futs = [ex.submit(upload_asset, rel, pv, "video/mp4")
+                       for pv in previews]
+            job_fut = ex.submit(upload_asset, rel, job_path,
+                                "application/json")
+            src_fut.result()
+            preview_urls = [f.result() for f in pv_futs]
+            job_fut.result()
         preview_url = preview_urls[0] if preview_urls else None
-        upload_asset(rel, job_path, "application/json")
         gh_put_job_json(job_path)
         publish_job_telegraph(job_path, preview_urls, PREVIEW_CHUNK_S)
     except Exception as e:
