@@ -750,15 +750,22 @@ def make_previews(video, duration):
     Returns the list of chunk paths in order."""
     import math
     n = max(1, math.ceil(duration / PREVIEW_CHUNK_S))
-    paths = []
-    for i in range(n):
+    paths = [WORK / f"preview_{i}.mp4" for i in range(n)]
+
+    def one(i):
         start = i * PREVIEW_CHUNK_S
-        out = WORK / f"preview_{i}.mp4"
-        make_preview(video, out, min(PREVIEW_CHUNK_S, duration - start),
+        make_preview(video, paths[i],
+                     min(PREVIEW_CHUNK_S, duration - start),
                      start=start)
-        paths.append(out)
-        PROG.update(80 + int(9 * (i + 1) / n),
-                    f"Preview ဖန်တီးနေတယ် ({i + 1}/{n})")
+        return i
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for fut in [ex.submit(one, i) for i in range(n)]:
+            fut.result()
+            done += 1
+            PROG.update(80 + int(9 * done / n),
+                        f"Preview ဖန်တီးနေတယ် ({done}/{n})")
     return paths
 
 
@@ -934,7 +941,7 @@ def _gemini_post_once(model, body, key):
     return r.status_code, None, r.headers.get("Retry-After"), r.text
 
 
-def _gemini_call(model, body):
+def _gemini_call(model, body, start_ki=0):
     """One generateContent call with patience AND key rotation: a
     per-minute 429/503 is retried on the same key with backoff
     (Retry-After honoured); a per-DAY quota 429 (Google's error body
@@ -946,7 +953,12 @@ def _gemini_call(model, body):
     if not keys:
         raise _gemini_http_error(401)
     waits = [30, 60, 120]
-    for ki, key in enumerate(keys):
+    order = list(range(len(keys)))
+    if keys and not os.environ.get("VAULT_MODE"):
+        s = start_ki % len(keys)
+        order = order[s:] + order[:s]
+    for ki in order:
+        key = keys[ki]
         if ki in _SPENT_KEYS:
             continue
         timeout_tries = 0
@@ -1002,7 +1014,7 @@ def _parse_numbered(text):
     return got
 
 
-def _translate_batch(model, batch, system_text):
+def _translate_batch(model, batch, system_text, start_ki=0):
     """One mega-batch call (up to ~100 lines). Returns {idx: my} with
     idx local to the batch; missing indices get ONE repair call that
     re-asks only for the missing lines."""
@@ -1013,7 +1025,7 @@ def _translate_batch(model, batch, system_text):
             "contents": [{"parts": [{"text": user}]}],
             "generationConfig": {"temperature": 0.3,
                                  "maxOutputTokens": 64000}}
-    d = _gemini_call(model, body)
+    d = _gemini_call(model, body, start_ki)
     text = d["candidates"][0]["content"]["parts"][0]["text"]
     got = _parse_numbered(text)
     missing = [j for j in range(len(batch)) if j + 1 not in got
@@ -1029,7 +1041,7 @@ def _translate_batch(model, batch, system_text):
                  "contents": [{"parts": [{"text": user2}]}],
                  "generationConfig": {"temperature": 0.3,
                                       "maxOutputTokens": 32000}}
-        d2 = _gemini_call(model, body2)
+        d2 = _gemini_call(model, body2, start_ki)
         got2 = _parse_numbered(
             d2["candidates"][0]["content"]["parts"][0]["text"])
         for k, j in enumerate(missing):
@@ -1059,30 +1071,56 @@ def gemini_translate(lines, system_text, ckpt_rel=None):
                     out[idx] = v
             print(f"translation checkpoint: {len(done)} lines "
                   f"already done", flush=True)
-    B = 50
+    # 100-line batches, 6 in parallel across the key projects:
+    # sequential 50-line batches took ~13.5 min for one video
+    # (2026-12-13); parallel mega-batches target ~2-3 min.
+    B = 100
+    todo = []
     for i in range(0, len(lines), B):
         batch = lines[i:i + B]
         if all(out[i + j] is not None for j in range(len(batch))):
             continue
-        try:
+        todo.append((i, batch))
+
+    def run_batch(item):
+        i, batch = item
+        return i, _translate_batch(model, batch, system_text,
+                                   start_ki=(i // B))
+
+    failed = []
+    if todo:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for item, fut in [(it, ex.submit(run_batch, it))
+                              for it in todo]:
+                try:
+                    i, got = fut.result()
+                except Exception as e:
+                    print(f"batch {item[0]} failed: {e}",
+                          flush=True)
+                    failed.append(item)
+                    continue
+                for j in range(len(todo_batch := lines[i:i + B])):
+                    out[i + j] = got.get(j + 1)
+                    if out[i + j]:
+                        done[i + j] = out[i + j]
+    if failed:
+        # model-switch fallback, sequential, same as before
+        if _GEMINI_MODEL_IDX[0] + 1 >= len(_GEMINI_MODELS):
+            raise RuntimeError("Gemini batches failed, no fallback")
+        _GEMINI_MODEL_IDX[0] += 1
+        _SPENT_KEYS.clear()
+        model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+        print(f"switching model to {model}", flush=True)
+        for i, batch in failed:
             got = _translate_batch(model, batch, system_text)
-        except Exception:
-            if _GEMINI_MODEL_IDX[0] + 1 >= len(_GEMINI_MODELS):
-                raise
-            _GEMINI_MODEL_IDX[0] += 1
-            _SPENT_KEYS.clear()
-            model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
-            print(f"switching model to {model}", flush=True)
-            got = _translate_batch(model, batch, system_text)
-        for j in range(len(batch)):
-            out[i + j] = got.get(j + 1)
-            if out[i + j]:
-                done[i + j] = out[i + j]
-        if ckpt_rel is not None:
-            _ckpt_upload(ckpt_rel, "trans-progress.json",
-                         {"done": {str(k): v
-                                   for k, v in done.items()}})
-        time.sleep(3)
+            for j in range(len(batch)):
+                out[i + j] = got.get(j + 1)
+                if out[i + j]:
+                    done[i + j] = out[i + j]
+    if ckpt_rel is not None:
+        _ckpt_upload(ckpt_rel, "trans-progress.json",
+                     {"done": {str(k): v
+                               for k, v in done.items()}})
     if any(v is None or not str(v).strip() for v in out):
         raise RuntimeError("Gemini returned a wrong line count")
     return out
@@ -1929,7 +1967,7 @@ def _align_init(model_path):
 
 def _align_chunk(task):
     """One chunk: extract 16kHz wav, align, return (chunk, words)
-    with times already shifted to global +0.29 perceptual offset (was 0.39; his 2026-12-13 verdict: slightly late)."""
+    with times already shifted to global +0.19 perceptual offset (0.39->0.29->0.19; still slightly late 2026-12-13)."""
     import soundfile as sf
     chunk, video, t0, t1, text = task
     wav = WORK / f"align_chunk{chunk}.wav"
@@ -1940,11 +1978,11 @@ def _align_chunk(task):
     audio, _sr = sf.read(str(wav))
     out = _FA.align(audio, text)
     return chunk, [{"word": w["word"],
-                    "start": w["start"] + t0 + 0.29,
-                    "end": w["end"] + t0 + 0.29} for w in out]
+                    "start": w["start"] + t0 + 0.19,
+                    "end": w["end"] + t0 + 0.19} for w in out]
 
 
-def _align_matrix(video, segs, nch=12, timeout_s=1500):
+def _align_matrix(video, segs, nch=24, timeout_s=1500):
     """Align via 12 parallel GitHub runners (scicom-matrix.yml).
 
     In-runner alignment is too slow for every video (first 4 of 12
@@ -1964,7 +2002,7 @@ def _align_matrix(video, segs, nch=12, timeout_s=1500):
                 delete_asset(a["id"])
         inp = WORK / "align_input.json"
         inp.write_text(json.dumps(
-            {"offset": 0.29,
+            {"offset": 0.19, "nch": nch,
              "segs": [{"start": s["start"], "end": s["end"],
                        "en": s["en"]} for s in segs]},
             ensure_ascii=False), encoding="utf-8")
@@ -2018,7 +2056,7 @@ def _align_matrix(video, segs, nch=12, timeout_s=1500):
 def align_segs_scicom(video, segs):
     """Word-by-word forced alignment (Scicom Whisper-Large-V3-Turbo),
     the proven manual method, now automatic in draft: 12 chunks with
-    boundaries from the draft segs, +0.29s perceptual offset, cue
+    boundaries from the draft segs, +0.19s perceptual offset, cue
     start = first word, end = max(last word, start+0.8), overlap cap
     next-0.05, split cues >7 MY words (parts timed by
     their aligned EN words). Any failure returns the
