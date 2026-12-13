@@ -1919,7 +1919,7 @@ def align_segs_scicom(video, segs):
                           part[-1]["end"] + 2,
                           " ".join(s["en"] for s in part)))
         nworkers = max(1, min(
-            int(os.environ.get("ALIGN_WORKERS", "4")),
+            int(os.environ.get("ALIGN_WORKERS", "2")),
             os.cpu_count() or 1, len(tasks)))
         results = {}
         try:
