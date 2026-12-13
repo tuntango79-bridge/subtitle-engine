@@ -25,7 +25,7 @@ source from release job-<JOB_ID>, render the final video with the
 edited values, upload output.mp4 + subtitles.srt to the same release,
 status page upserted to stage "done".
 """
-import base64, codecs, difflib, glob, html, json, os, re, subprocess
+import base64, codecs, difflib, glob, html, json, os, re, subprocess, zipfile
 import sys, threading, time, urllib.parse, uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1423,10 +1423,11 @@ def render_pngs(segs, png_dir, video_w, base_font, colour):
     return made
 
 
-def render(video, segs, cfg, duration, cb):
-    """prod.render (logo dropped — not in the settings shape): ALWAYS
-    720x1280 centre-crop fill; blur box from settings fractions; subs
-    centred on the blur band; 300s windows + concat."""
+def _render_plan(video, cfg):
+    """Geometry/encode plan for render() and the matrix render.
+    `video` may be a local path or an https URL (ffprobe range-reads
+    the release asset), so the matrix path never downloads the source
+    just to measure it."""
     sw, sh, _ = ffprobe(video)
     sar = probe_sar(video)
     nw = max(2, int(sw * sar) // 2 * 2)
@@ -1446,14 +1447,57 @@ def render(video, segs, cfg, duration, cb):
         W, H, MAXRATE = 720, 1280, "1400k"
     base_font = max(14, int(H * float(cfg.get("font_size", 3.2)) / 100))
     colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
-    pngs = render_pngs(segs, WORK / "pngs", W, base_font, colour)
     blur = bool(cfg.get("blur_enable", True))
     bx = int(W * float(cfg.get("blur_x", 0.0)))
     by = int(H * float(cfg.get("blur_y", 0.685)))
     bw = int(W * float(cfg.get("blur_w", 1.0)))
     bh = int(H * float(cfg.get("blur_h", 0.175)))
     band_cy = by + bh // 2 if blur else int(H * 0.90)
-    audio = has_audio(video)
+    return {"W": W, "H": H, "MAXRATE": MAXRATE, "cw": cw, "ch": ch,
+            "cx": cx, "cy": cy, "base_font": base_font,
+            "colour": colour, "blur": blur, "bx": bx, "by": by,
+            "bw": bw, "bh": bh, "band_cy": band_cy,
+            "audio": has_audio(video)}
+
+
+def _concat_parts(parts, out_path):
+    """Concat rendered parts (stream copy + faststart). Shared by the
+    local window render and the matrix render so both produce the
+    exact same container."""
+    if len(parts) == 1:
+        pathlib.Path(parts[0]).replace(out_path)
+        return out_path
+    lst = WORK / "concat.txt"
+    # Absolute paths: local parts live in WORK but matrix parts in
+    # WORK/render_parts — basenames would resolve against the list
+    # file's directory and miss the matrix parts.
+    lst.write_text("".join(
+        f"file '{pathlib.Path(p).resolve()}'\n" for p in parts),
+        encoding="utf-8")
+    # WORK is a relative path ("job"): absolute args, no cwd —
+    # relative args + cwd="job" made ffmpeg look for
+    # job/job/concat.txt and die after the whole render (run #74).
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f",
+                    "concat", "-safe", "0", "-i",
+                    str(lst.resolve()),
+                    "-c", "copy", "-movflags", "+faststart",
+                    str(pathlib.Path(out_path).resolve())],
+                   check=True)
+    return out_path
+
+
+def render(video, segs, cfg, duration, cb):
+    """prod.render (logo dropped — not in the settings shape): ALWAYS
+    720x1280 centre-crop fill; blur box from settings fractions; subs
+    centred on the blur band; 300s windows + concat."""
+    plan = _render_plan(video, cfg)
+    W, H, MAXRATE = plan["W"], plan["H"], plan["MAXRATE"]
+    cw, ch, cx, cy = plan["cw"], plan["ch"], plan["cx"], plan["cy"]
+    blur, bx, by = plan["blur"], plan["bx"], plan["by"]
+    bw, bh, band_cy = plan["bw"], plan["bh"], plan["band_cy"]
+    audio = plan["audio"]
+    pngs = render_pngs(segs, WORK / "pngs", W, plan["base_font"],
+                       plan["colour"])
     WIN = 300.0
     nwin = max(1, int(duration // WIN) + (1 if duration % WIN > 0.5 else 0))
     parts = [WORK / f"part{wi:03d}.mp4" for wi in range(nwin)]
@@ -1500,23 +1544,7 @@ def render(video, segs, cfg, duration, cb):
             fut.result()
             done += 1
             cb(done / nwin)
-    out_path = WORK / "output.mp4"
-    if len(parts) == 1:
-        parts[0].replace(out_path)
-    else:
-        lst = WORK / "concat.txt"
-        lst.write_text("".join(f"file '{p.name}'\n" for p in parts),
-                       encoding="utf-8")
-        # WORK is a relative path ("job"): absolute args, no cwd —
-        # relative args + cwd="job" made ffmpeg look for
-        # job/job/concat.txt and die after the whole render (run #74).
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f",
-                        "concat", "-safe", "0", "-i",
-                        str(lst.resolve()),
-                        "-c", "copy", "-movflags", "+faststart",
-                        str(out_path.resolve())],
-                       check=True)
-    return out_path
+    return _concat_parts(parts, WORK / "output.mp4")
 
 
 # ------------------------------------------------------------------ srt
@@ -1606,11 +1634,22 @@ def _gh_hdr():
 
 
 def list_assets(release):
-    r = requests.get(
-        f"https://api.github.com/repos/{GH_REPO}/releases/"
-        f"{release['id']}/assets?per_page=100", headers=_gh_hdr(), timeout=60)
-    r.raise_for_status()
-    return r.json()
+    # Paginate: a 2.5h job's release holds previews (30) + align
+    # words (24) + render bundles/parts (48) + source/job/output,
+    # well over one 100-asset page — a single page would hide render
+    # parts from the matrix poll and hang it until timeout.
+    assets, page = [], 1
+    while True:
+        r = requests.get(
+            f"https://api.github.com/repos/{GH_REPO}/releases/"
+            f"{release['id']}/assets?per_page=100&page={page}",
+            headers=_gh_hdr(), timeout=60)
+        r.raise_for_status()
+        batch = r.json()
+        assets += batch
+        if len(batch) < 100:
+            return assets
+        page += 1
 
 
 def delete_asset(asset_id):
@@ -1632,6 +1671,172 @@ def download_asset(asset, dest):
             for chunk in r.iter_content(1 << 20):
                 f.write(chunk)
     return dest
+
+
+
+# ------------------------------------------------------ matrix render
+def _render_parts(duration, max_parts=24, min_span=60.0):
+    """Split [0, duration) into <=max_parts equal spans for the render
+    matrix. Spans stay >=~min_span so runner startup (~30-60s) never
+    dominates: 35min -> 24x87.5s, 2.5h -> 24x375s, 10min -> 10x60s.
+    Equal spans (not 300s windows) balance the slowest runner."""
+    if duration <= min_span:
+        return [(0.0, float(duration))]
+    n = max(1, min(max_parts, int(duration // min_span)))
+    span = duration / n
+    return [(round(i * span, 3),
+             round(min(duration, (i + 1) * span), 3))
+            for i in range(n)]
+
+
+def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name):
+    """Everything one render-matrix runner needs. PNGs are rendered
+    HERE (Pillow+raqm, Myanmar font) and shipped in the bundle zip,
+    so runners need no font/Pillow and the burned text is byte-
+    identical to the local render. Cue times are relative to w0,
+    unclamped — the runner applies the same max(0, s) the local
+    window render does, so a cue crossing a part boundary shows in
+    both parts exactly as it does across local 300s windows."""
+    cues = [{"png": pathlib.Path(p).name,
+             "start": round(s - w0, 3), "end": round(e - w0, 3)}
+            for p, s, e in pngs if e > w0 and s < w1]
+    return {"part": part, "w0": w0, "w1": w1, "cues": cues,
+            "src_url": src_url, "src_name": src_name,
+            "plan": {k: plan[k] for k in
+                     ("W", "H", "MAXRATE", "cw", "ch", "cx", "cy",
+                      "blur", "bx", "by", "bw", "bh", "band_cy",
+                      "audio")}}
+
+
+def _build_bundles(token, parts, pngs, plan, src_url, src_name):
+    """One zip per part: manifest.json + that part's subtitle PNGs."""
+    bdir = WORK / "render_bundles"
+    bdir.mkdir(exist_ok=True)
+    bundles = []
+    for i, (w0, w1) in enumerate(parts):
+        man = _part_manifest(i, w0, w1, pngs, plan, src_url, src_name)
+        zp = bdir / f"render_bundle_{token}_{i}.zip"
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("manifest.json",
+                       json.dumps(man, ensure_ascii=False))
+            for c in man["cues"]:
+                z.write(WORK / "pngs" / c["png"], f"pngs/{c['png']}")
+        bundles.append(zp)
+    return bundles
+
+
+def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
+                  rel):
+    """Render split across <=24 GitHub Actions runners
+    (render-matrix.yml + render_chunk.py), mirroring the align
+    matrix. Each runner HTTP-range-streams ONLY its span from the
+    public release asset (ffmpeg -ss before -i on the download URL —
+    the same input-seek the local window render uses, so subtitle
+    timing and audio sync are identical by construction; the repo
+    is public, as the align matrix's unauthenticated curl fetch
+    already relies on). No runner downloads the full source unless
+    streaming fails inside that runner. Returns output.mp4 path, or
+    None on ANY failure — caller falls back to local render()."""
+    if os.environ.get("SKIP_RENDER_MATRIX"):
+        return None
+    if not (GH_TOKEN and GH_REPO and JOB_ID and src_url):
+        return None
+    token = uuid.uuid4().hex[:8]
+    try:
+        _, _, full_dur = ffprobe(src_url)
+        duration = min(full_dur, float(duration_hint)) \
+            if duration_hint else full_dur
+        parts = _render_parts(duration)
+        if len(parts) < 2:
+            return None  # short video: local render beats startup
+        plan = _render_plan(src_url, cfg)
+        pngs = render_pngs(segs, WORK / "pngs", plan["W"],
+                           plan["base_font"], plan["colour"])
+        bundles = _build_bundles(token, parts, pngs, plan, src_url,
+                                 src_name)
+        print(f"render matrix: {len(parts)} parts, span "
+              f"{parts[0][1] - parts[0][0]:.0f}s, token {token}",
+              flush=True)
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(lambda zp: upload_asset(
+                rel, zp, "application/zip"), bundles))
+        cb(0.05)
+        r = requests.post(
+            f"https://api.github.com/repos/{GH_REPO}/actions/"
+            "workflows/render-matrix.yml/dispatches",
+            headers=_gh_hdr(),
+            json={"ref": "main",
+                  "inputs": {"job_id": JOB_ID, "token": token,
+                             "parts": json.dumps(
+                                 list(range(len(parts))))}},
+            timeout=60)
+        print("render matrix dispatch:", r.status_code, flush=True)
+        if r.status_code not in (200, 204):
+            return None
+        want = {f"render_part_{token}_{i}.mp4"
+                for i in range(len(parts))}
+        # Generous but bounded: worst span 375s encodes in ~1-3min;
+        # 10min without all parts means something is stuck and the
+        # local fallback, though slow, is the honest path.
+        deadline = time.time() + 600
+        found = {}
+        while time.time() < deadline:
+            time.sleep(10)
+            assets = {a["name"]: a for a in list_assets(rel)}
+            got = want & set(assets)
+            cb(0.05 + 0.8 * len(got) / len(parts))
+            print(f"render matrix: {len(got)}/{len(parts)} parts",
+                  flush=True)
+            if got == want:
+                found = assets
+                break
+        if not found:
+            print("render matrix timed out", flush=True)
+            return None
+        pdir = WORK / "render_parts"
+        pdir.mkdir(exist_ok=True)
+        local = [pdir / f"part{i:03d}.mp4"
+                 for i in range(len(parts))]
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(lambda i: download_asset(
+                found[f"render_part_{token}_{i}.mp4"], local[i]),
+                range(len(parts))))
+        # Verify every part's duration before trusting the concat:
+        # a truncated/stream-broken part must trigger fallback,
+        # never ship a film with a missing chunk.
+        total = 0.0
+        for (w0, w1), lp in zip(parts, local):
+            _, _, pd = ffprobe(lp)
+            if abs(pd - (w1 - w0)) > max(1.5, (w1 - w0) * 0.02):
+                print(f"render matrix: part {lp.name} duration "
+                      f"{pd:.1f}s != span {w1 - w0:.1f}s",
+                      flush=True)
+                return None
+            total += pd
+        if abs(total - duration) > 3.0:
+            print(f"render matrix: total {total:.1f}s != "
+                  f"{duration:.1f}s", flush=True)
+            return None
+        cb(0.95)
+        out = _concat_parts(local, WORK / "output.mp4")
+        print(f"render matrix done: {len(parts)} parts, "
+              f"{total:.1f}s", flush=True)
+        return out
+    except Exception as e:
+        print("render matrix failed, local fallback:", e, flush=True)
+        return None
+    finally:
+        # Best-effort cleanup of this run's bundles/parts so the
+        # release does not accumulate ~1GB per export. Token-scoped:
+        # never touches another run's assets.
+        try:
+            for a in list_assets(rel):
+                if (a["name"].startswith(f"render_bundle_{token}_")
+                        or a["name"].startswith(
+                            f"render_part_{token}_")):
+                    delete_asset(a["id"])
+        except Exception as e:
+            print("render matrix cleanup skipped:", e, flush=True)
 
 
 # ------------------------------------------------------- checkpoints
@@ -2579,13 +2784,12 @@ def main_render():
                       if a["name"].startswith("source")), None)
     if src_asset is None:
         fail("Source ရှာ", "no source* asset in the release")
-    video = WORK / src_asset["name"]
-    try:
-        download_asset(src_asset, video)
-    except Exception as e:
-        fail("Source ဒေါင်းလုပ်", e)
-    _, _, full_dur = ffprobe(video)
-    duration = full_dur
+    # Matrix render range-streams the source from its public release
+    # URL, so the parent no longer downloads the whole film up front
+    # (~1.2GB for 2.5h). The local download happens only if the
+    # matrix path fails and we fall back to render().
+    src_url = src_asset.get("browser_download_url") or ""
+    duration = None
     job_asset = next((a for a in assets if a["name"] == "job.json"),
                      None)
     if job_asset is not None:
@@ -2595,7 +2799,7 @@ def main_render():
             if jd.get("title"):
                 title = str(jd["title"])
             if jd.get("duration"):
-                duration = min(full_dur, float(jd["duration"]))
+                duration = float(jd["duration"])
             if not segs and jd.get("segs"):
                 # Last resort only: ticket and JobFix both empty.
                 segs = [{"start": float(s.get("start", 0)),
@@ -2612,12 +2816,25 @@ def main_render():
     # 12.7s to this cap, found 2026-12-10). Render to full_dur.
     srt_path = WORK / "subtitles.srt"
     srt_path.write_text(build_srt(segs), encoding="utf-8")
-    try:
-        out = render(video, segs, cfg, duration,
-                     lambda f: PROG.update(20 + 70 * f,
-                                           "ဗီဒီယို ဖန်တီးနေတယ်"))
-    except Exception as e:
-        fail("ဗီဒီယို ဖန်တီး (render)", e)
+    render_cb = lambda f: PROG.update(20 + 70 * f,
+                                      "ဗီဒီယို ဖန်တီးနေတယ်")
+    out = render_matrix(src_url, src_asset["name"], segs, cfg,
+                        duration, render_cb, rel)
+    if out is None:
+        # Fallback: original single-runner render, source downloaded
+        # in full exactly as before the matrix existed.
+        print("render: local single-runner path", flush=True)
+        video = WORK / src_asset["name"]
+        try:
+            download_asset(src_asset, video)
+        except Exception as e:
+            fail("Source ဒေါင်းလုပ်", e)
+        _, _, full_dur = ffprobe(video)
+        duration = min(full_dur, duration) if duration else full_dur
+        try:
+            out = render(video, segs, cfg, duration, render_cb)
+        except Exception as e:
+            fail("ဗီဒီယို ဖန်တီး (render)", e)
     PROG.update(95, "တင်နေတယ်")
     try:
         for a in list_assets(rel):
