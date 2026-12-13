@@ -68,6 +68,8 @@ jobs:
           JOB_ID: ${{ inputs.job_id }}
           MODE: ${{ inputs.mode }}
           TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
           STATUS_PATH: ${{ vars.STATUS_PATH }}
           EXPORTS_PATH: ${{ vars.EXPORTS_PATH }}
         run: python engine.py
