@@ -1,0 +1,43 @@
+name: scicom-matrix
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  align:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet transformers safetensors soundfile huggingface_hub
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Cache HF align model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: scicom-v1
+      - name: fetch
+        run: |
+          curl -sL -o align_input.json "https://github.com/${{ github.repository }}/releases/download/job-${{ inputs.job_id }}/align_input.json"
+          curl -sL -o source.mp4 "https://github.com/${{ github.repository }}/releases/download/job-${{ inputs.job_id }}/source.mp4"
+          ls -la align_input.json source.mp4
+      - name: align chunk
+        run: python scicom_chunk.py ${{ matrix.chunk }}
+      - name: upload result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "job-${{ inputs.job_id }}" "align_words_${{ matrix.chunk }}.json" --clobber
