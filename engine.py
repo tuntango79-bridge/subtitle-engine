@@ -1944,6 +1944,77 @@ def _align_chunk(task):
                     "end": w["end"] + t0 + 0.29} for w in out]
 
 
+def _align_matrix(video, segs, nch=12, timeout_s=1500):
+    """Align via 12 parallel GitHub runners (scicom-matrix.yml).
+
+    In-runner alignment is too slow for every video (first 4 of 12
+    chunks took ~45 min on 2026-12-13). Each matrix runner aligns one
+    chunk with all 4 vCPUs. Returns {chunk: words} or None on any
+    failure — caller falls back to in-runner alignment.
+    """
+    if not (GH_TOKEN and GH_REPO and JOB_ID):
+        return None
+    if os.environ.get("SKIP_ALIGN_MATRIX"):
+        return None
+    try:
+        rel = gh_release(JOB_ID)
+        # clear stale results from an earlier attempt
+        for a in list_assets(rel):
+            if a["name"].startswith("align_words_"):
+                delete_asset(a["id"])
+        inp = WORK / "align_input.json"
+        inp.write_text(json.dumps(
+            {"offset": 0.29,
+             "segs": [{"start": s["start"], "end": s["end"],
+                       "en": s["en"]} for s in segs]},
+            ensure_ascii=False), encoding="utf-8")
+        src = pathlib.Path(video)
+        if src.name != "source.mp4":
+            dst = WORK / "source.mp4"
+            if not dst.exists():
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    import shutil
+                    shutil.copyfile(src, dst)
+            src = dst
+        upload_asset(rel, src, "video/mp4")
+        upload_asset(rel, inp, "application/json")
+        r = requests.post(
+            f"https://api.github.com/repos/{GH_REPO}/actions/"
+            "workflows/scicom-matrix.yml/dispatches",
+            headers=_gh_hdr(),
+            json={"ref": "main", "inputs": {"job_id": JOB_ID}},
+            timeout=60)
+        print("align matrix dispatch:", r.status_code, flush=True)
+        if r.status_code not in (200, 204):
+            return None
+        want = {f"align_words_{i}.json" for i in range(nch)}
+        deadline = time.time() + timeout_s
+        found = {}
+        while time.time() < deadline:
+            time.sleep(20)
+            assets = {a["name"]: a for a in list_assets(rel)}
+            got = want & set(assets)
+            PROG.update(71 + 8 * len(got) / nch,
+                        "စကားလုံး အချိန် ညှိနေတယ်")
+            print(f"align matrix: {len(got)}/{nch} chunks",
+                  flush=True)
+            if got == want:
+                for i in range(nch):
+                    dest = WORK / f"align_words_{i}.json"
+                    download_asset(assets[f"align_words_{i}.json"],
+                                   dest)
+                    found[i] = json.loads(
+                        dest.read_text(encoding="utf-8"))
+                return found
+        print("align matrix timed out", flush=True)
+        return None
+    except Exception as e:
+        print("align matrix failed:", e, flush=True)
+        return None
+
+
 def align_segs_scicom(video, segs):
     """Word-by-word forced alignment (Scicom Whisper-Large-V3-Turbo),
     the proven manual method, now automatic in draft: 12 chunks with
@@ -1955,11 +2026,8 @@ def align_segs_scicom(video, segs):
     if os.environ.get("SKIP_ALIGN") or not segs:
         return segs
     try:
-        from huggingface_hub import snapshot_download
         PROG.update(71, "စကားလုံး အချိန် ညှိနေတယ်")
-        path = snapshot_download(
-            "Scicom-intl/Where-Words-Begin-and-End-"
-            "Whisper-Large-V3-Turbo-Long")
+        path = None  # model only needed for in-runner fallback
         nch = 12
         per = (len(segs) + nch - 1) // nch
         tasks = []
@@ -1974,10 +2042,18 @@ def align_segs_scicom(video, segs):
         nworkers = max(1, min(
             int(os.environ.get("ALIGN_WORKERS", "2")),
             os.cpu_count() or 1, len(tasks)))
-        results = {}
+        results = _align_matrix(video, segs) or {}
+        if results:
+            print("align: matrix results used", flush=True)
         try:
+            if results:
+                raise RuntimeError("matrix done")
             if nworkers == 1:
                 raise RuntimeError("single worker requested")
+            from huggingface_hub import snapshot_download
+            path = snapshot_download(
+                "Scicom-intl/Where-Words-Begin-and-End-"
+                "Whisper-Large-V3-Turbo-Long")
             print(f"align: {len(tasks)} chunks over {nworkers} "
                   f"workers", flush=True)
             with Pool(nworkers, initializer=_align_init,
@@ -1992,19 +2068,26 @@ def align_segs_scicom(video, segs):
                     print(f"align chunk {chunk}: {len(cwords)} words "
                           f"({done}/{len(tasks)})", flush=True)
         except Exception as e:
-            # Parallel path failed (pool/model-per-worker): fall back
-            # to the original sequential aligner, same results.
-            print("align parallel failed, sequential fallback:", e,
-                  flush=True)
-            results = {}
-            _align_init(path)
-            for i, task in enumerate(tasks):
-                chunk, cwords = _align_chunk(task)
-                results[chunk] = cwords
-                PROG.update(71 + 8 * (i + 1) / len(tasks),
-                            "စကားလုံး အချိန် ညှိနေတယ်")
-                print(f"align chunk {chunk}: {len(cwords)} words",
-                      flush=True)
+            if results:
+                pass  # matrix already supplied every chunk
+            else:
+                # Parallel path failed: sequential aligner fallback.
+                print("align parallel failed, sequential fallback:",
+                      e, flush=True)
+                results = {}
+                if path is None:
+                    from huggingface_hub import snapshot_download
+                    path = snapshot_download(
+                        "Scicom-intl/Where-Words-Begin-and-End-"
+                        "Whisper-Large-V3-Turbo-Long")
+                _align_init(path)
+                for i, task in enumerate(tasks):
+                    chunk, cwords = _align_chunk(task)
+                    results[chunk] = cwords
+                    PROG.update(71 + 8 * (i + 1) / len(tasks),
+                                "စကားလုံး အချိန် ညှိနေတယ်")
+                    print(f"align chunk {chunk}: {len(cwords)} words",
+                          flush=True)
         words = []
         for chunk in sorted(results):
             words += results[chunk]
