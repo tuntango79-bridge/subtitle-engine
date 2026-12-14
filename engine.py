@@ -1218,6 +1218,308 @@ def gemini_translate(lines, system_text, ckpt_rel=None):
     return out
 
 
+# ------------------------------------------- video-context translation
+# Proven 2026-12-15 (video_translate_test.py): a 5-min clip inline at
+# fps 0.5 + numbered cues = ONE request, same count as a 100-line
+# text batch, 86/86 cues back, no refusal, ~136 s latency, ~20.7k
+# prompt tokens. The model sees faces / who speaks to whom / emotion,
+# so Burmese pronouns (နင်/ရှင်/မင်း/ခင်ဗျား) and slang land right.
+# TEXT_TRANSLATE=1 forces the old text-only path.
+VIDEO_CHUNK_S = 300
+VIDEO_RULES = """
+
+=== VIDEO CONTEXT RULES (this request includes the video clip) ===
+WATCH the clip before translating. The numbered lines are the English
+dialogue in this exact clip, in order, with [seconds] offsets into
+the clip. Use faces, who is speaking to whom, emotion and the
+situation to choose meaning, slang and pronouns. Speak like real
+Myanmar people actually talk to each other — natural, spoken, never
+bookish or AI-sounding.
+Pronoun rules by speaker -> listener:
+- Girl/Woman speaking to a Boy/Man: use နင် or ရှင် (နင် when close,
+  teasing or angry; ရှင် when softer/polite). NEVER မင်း.
+- Boy/Man speaking to a Girl/Woman: use မင်း. NEVER ရှင်.
+- Boy speaking to an older Man: use ခင်ဗျား (respectful). Boy to a
+  same-age/younger male friend: မင်း.
+- If the speaker or listener is unclear, drop the pronoun entirely.
+Song lyrics, background singing, or lines where nobody is actually
+speaking (music, moaning, breathing, noise): return exactly "—" for
+that number instead of a translation.
+Return EVERY number exactly once, same order, format 'N. text' (or
+'N. —'). Nothing else."""
+
+
+class _RateLimiter:
+    """Per-key request-start limiter: free tier is 5 RPM per project.
+    Bucket = key index the call starts on (round-robin by chunk)."""
+
+    def __init__(self, buckets, per_min=5):
+        self.buckets = max(1, buckets)
+        self.per_min = per_min
+        self.starts = [[] for _ in range(self.buckets)]
+        self.lock = threading.Lock()
+
+    def acquire(self, bucket):
+        b = bucket % self.buckets
+        while True:
+            with self.lock:
+                now = time.time()
+                self.starts[b] = [t for t in self.starts[b]
+                                  if now - t < 60]
+                if len(self.starts[b]) < self.per_min:
+                    self.starts[b].append(now)
+                    return
+                wait = 60 - (now - self.starts[b][0]) + 0.1
+            time.sleep(max(0.1, wait))
+
+
+def _video_chunks(cues, duration, chunk_s=VIDEO_CHUNK_S):
+    """Group cues into ~5-min chunks aligned to cue times: a chunk
+    starts at its first cue and takes every cue starting within
+    chunk_s of it, so no cue is split across clips and silent gaps
+    cost no request. Every cue lands in exactly one chunk.
+    Returns [{idxs: [global cue indexes], t0, t1}] with the clip
+    window padded 2 s around the first/last cue."""
+    order = sorted(range(len(cues)),
+                   key=lambda i: float(cues[i]["start"]))
+    chunks, cur, first_start = [], [], None
+    for i in order:
+        st = float(cues[i]["start"])
+        if cur and st >= first_start + chunk_s:
+            chunks.append(cur)
+            cur, first_start = [], None
+        if not cur:
+            first_start = st
+        cur.append(i)
+    if cur:
+        chunks.append(cur)
+    out = []
+    for idxs in chunks:
+        t0 = max(0.0, float(cues[idxs[0]]["start"]) - 2)
+        t1 = float(cues[idxs[-1]]["end"]) + 2
+        if duration:
+            t1 = min(float(duration), t1)
+        out.append({"idxs": idxs, "t0": t0, "t1": max(t1, t0 + 1)})
+    return out
+
+
+def _extract_clip(video, t0, t1, out):
+    """Low-res clip for inline upload: 480 wide, 2 fps encoded (the
+    API samples 0.5 fps), mono 64k audio. Few MB per 5 min."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error",
+           "-ss", str(t0), "-i", str(video), "-t", str(t1 - t0),
+           "-vf", "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2,"
+                  "scale=480:-2,setsar=1",
+           "-r", "2", "-c:v", "libx264", "-preset", "ultrafast",
+           "-crf", "32", "-c:a", "aac", "-b:a", "64k", "-ac", "1",
+           "-movflags", "+faststart", str(out)]
+    subprocess.run(cmd, check=True, timeout=600)
+    return out
+
+
+def _gemini_text_of(d):
+    """(text, refusal_or_None) from a generateContent response."""
+    fb = (d or {}).get("promptFeedback") or {}
+    if fb.get("blockReason"):
+        return "", f"promptFeedback:{fb['blockReason']}"
+    cands = (d or {}).get("candidates") or []
+    if not cands:
+        return "", "no candidates"
+    finish = cands[0].get("finishReason")
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts)
+    if finish and finish not in ("STOP", "MAX_TOKENS"):
+        return text, f"finishReason:{finish}"
+    if not text.strip():
+        return "", "empty response"
+    return text, None
+
+
+def _text_fallback_lines(model, lines, system_text, start_ki, limiter):
+    """Text-only translation of `lines`; returns {local_idx: my}.
+    Raises if any line is still missing — cues are never dropped."""
+    limiter.acquire(start_ki)
+    got = _translate_batch(model, lines, system_text, start_ki)
+    out = {}
+    for j in range(len(lines)):
+        v = got.get(j + 1)
+        if v and str(v).strip():
+            out[j] = "" if str(v).strip() in ("—", "-", "–") \
+                else str(v).strip()
+    if len(out) != len(lines):
+        raise RuntimeError(
+            f"text fallback returned {len(out)}/{len(lines)} lines")
+    return out
+
+
+def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
+                           video, start_ki, limiter, extract_sem):
+    """One video chunk -> {global cue idx: my} ('' = song/no
+    dialogue). Refusal or clip failure falls back to text-only for
+    the whole chunk; missing numbers are repaired text-only."""
+    idxs = chunk["idxs"]
+    lines = [cues[i]["text"] for i in idxs]
+
+    def whole_text_fallback(why):
+        print(f"video chunk {chunk_no}: {why} — text-only fallback "
+              f"for {len(lines)} lines", flush=True)
+        local = _text_fallback_lines(model, lines, system_text,
+                                     start_ki, limiter)
+        return {idxs[j]: v for j, v in local.items()}
+
+    clip = WORK / f"vclip_{chunk_no}.mp4"
+    try:
+        with extract_sem:
+            _extract_clip(video, chunk["t0"], chunk["t1"], clip)
+        b64 = base64.b64encode(clip.read_bytes()).decode()
+    except Exception as e:
+        return whole_text_fallback(f"clip extract failed ({e})")
+    finally:
+        try:
+            clip.unlink()
+        except OSError:
+            pass
+    numbered = "\n".join(
+        f"{j + 1}. [{float(cues[i]['start']) - chunk['t0']:.0f}s] "
+        f"{cues[i]['text']}" for j, i in enumerate(idxs))
+    user = ("Watch the clip, then translate each numbered line. "
+            "Output ONLY the numbered Burmese lines, same numbers, "
+            "nothing else.\n\n" + numbered)
+
+    def body(with_meta):
+        part = {"inlineData": {"mimeType": "video/mp4", "data": b64}}
+        if with_meta:
+            part["videoMetadata"] = {"fps": 0.5}
+        return {"system_instruction":
+                {"parts": [{"text": system_text + VIDEO_RULES}]},
+                "contents": [{"parts": [part, {"text": user}]}],
+                "generationConfig": {"temperature": 0.3,
+                                     "maxOutputTokens": 64000}}
+
+    limiter.acquire(start_ki)
+    try:
+        d = _gemini_call(model, body(True), start_ki)
+    except requests.HTTPError as e:
+        if getattr(e.response, "status_code", None) != 400:
+            raise
+        print(f"video chunk {chunk_no}: HTTP 400 with videoMetadata "
+              f"— retrying plain", flush=True)
+        limiter.acquire(start_ki)
+        d = _gemini_call(model, body(False), start_ki)
+    text, refusal = _gemini_text_of(d)
+    if refusal:
+        return whole_text_fallback(f"refusal ({refusal})")
+    got = _parse_numbered(text)
+    out, missing = {}, []
+    for j, i in enumerate(idxs):
+        v = got.get(j + 1)
+        if v is None or not str(v).strip():
+            missing.append(j)
+        elif str(v).strip() in ("—", "-", "–"):
+            out[i] = ""  # song / no dialogue: cue dropped by clean
+        else:
+            out[i] = str(v).strip()
+    if missing:
+        print(f"video chunk {chunk_no}: {len(missing)} lines "
+              f"missing, repairing text-only", flush=True)
+        local = _text_fallback_lines(
+            model, [lines[j] for j in missing], system_text,
+            start_ki, limiter)
+        for k, j in enumerate(missing):
+            out[idxs[j]] = local[k]
+    return out
+
+
+def _cues_fingerprint(cues):
+    import hashlib
+    h = hashlib.sha1()
+    for c in cues:
+        h.update(c["text"].encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def gemini_translate_video(cues, system_text, video, duration,
+                           ckpt_rel=None):
+    """Video-context translation for every cue. Chunks run in
+    parallel across the key projects under a 5 RPM/key limiter;
+    each finished chunk is checkpointed ('' song lines included)
+    so a resumed run never re-spends quota on it. Returns [my]
+    aligned with cues; '' means song/no-dialogue."""
+    chunks = _video_chunks(cues, duration)
+    done = {}
+    fp = _cues_fingerprint(cues)
+    if ckpt_rel is not None:
+        prog = _ckpt_download(ckpt_rel, "trans-video-progress.json")
+        if (prog and prog.get("fp") == fp
+                and isinstance(prog.get("done"), dict)):
+            done = {int(k): v for k, v in prog["done"].items()
+                    if 0 <= int(k) < len(cues)}
+            print(f"video translation checkpoint: {len(done)} lines "
+                  f"already done", flush=True)
+    todo = [(n, ch) for n, ch in enumerate(chunks)
+            if not all(i in done for i in ch["idxs"])]
+    print(f"video translation: {len(chunks)} chunks, "
+          f"{len(todo)} to do, {len(cues)} cues", flush=True)
+    n_buckets = len(_GEMINI_KEYS) + (1 if os.environ.get("VAULT_MODE")
+                                     else 0)
+    ckpt_lock = threading.Lock()
+
+    def save_ckpt():
+        if ckpt_rel is None:
+            return
+        with ckpt_lock:
+            _ckpt_upload(ckpt_rel, "trans-video-progress.json",
+                         {"fp": fp,
+                          "done": {str(k): v
+                                   for k, v in done.items()}})
+
+    def run_chunks(items, model):
+        limiter = _RateLimiter(n_buckets)
+        extract_sem = threading.Semaphore(4)
+        failed = []
+        with ThreadPoolExecutor(
+                max_workers=max(1, min(30, len(items)))) as ex:
+            futs = {ex.submit(_translate_video_chunk, model, n, ch,
+                              cues, system_text, video, n, limiter,
+                              extract_sem): (n, ch)
+                    for n, ch in items}
+            for fut in as_completed(futs):
+                n, ch = futs[fut]
+                try:
+                    got = fut.result()
+                except Exception as e:
+                    print(f"video chunk {n} failed: {e}", flush=True)
+                    failed.append((n, ch))
+                    continue
+                done.update(got)
+                save_ckpt()
+                print(f"video chunk {n} done "
+                      f"({len(done)}/{len(cues)} lines)", flush=True)
+        return failed
+
+    if todo:
+        model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+        failed = run_chunks(todo, model)
+        if failed:
+            if _GEMINI_MODEL_IDX[0] + 1 >= len(_GEMINI_MODELS):
+                raise RuntimeError(
+                    f"{len(failed)} video chunks failed, no fallback")
+            _GEMINI_MODEL_IDX[0] += 1
+            _SPENT_KEYS.clear()
+            model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+            print(f"switching model to {model} for "
+                  f"{len(failed)} chunks", flush=True)
+            failed = run_chunks(failed, model)
+            if failed:
+                raise RuntimeError(
+                    f"{len(failed)} video chunks failed on {model}")
+    if len(done) != len(cues):
+        raise RuntimeError(
+            f"video translation incomplete: {len(done)}/{len(cues)}")
+    return [done[i] for i in range(len(cues))]
+
+
 # ------------------------------------------------------------------ OCR
 def _ocr_init():
     global _OCR
@@ -2801,8 +3103,15 @@ def main_draft():
         align_thread = threading.Thread(target=_align_bg, daemon=True)
         if not os.environ.get("SKIP_ALIGN"):
             align_thread.start()
-        mys = gemini_translate([c["text"] for c in cues], system_text,
-                               ckpt_rel)
+        if (video and pathlib.Path(video).exists()
+                and not os.environ.get("TEXT_TRANSLATE")):
+            mys = gemini_translate_video(cues, system_text, video,
+                                         duration, ckpt_rel)
+        else:
+            print("text-only translation (no source video or "
+                  "TEXT_TRANSLATE set)", flush=True)
+            mys = gemini_translate([c["text"] for c in cues],
+                                   system_text, ckpt_rel)
         segs = [{"start": c["start"], "end": c["end"], "en": c["text"],
                  "my": clean_my(m)} for c, m in zip(cues, mys)]
     except Exception as e:
