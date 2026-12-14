@@ -119,6 +119,12 @@ MY: ဒီပွဲက အရမ်း စည်တယ်ကွာ၊ လူတ�
 - Keep ALL names of people AND places in ENGLISH letters, exactly as
   written (Ethan, Mr Grant, Bangkok, Cloud Nine). Never write a name
   or place in Myanmar script.
+- READ THE SCENE: numbered lines are one continuous conversation. Before translating a line, read the lines before and after it and decide what the speaker actually means in that moment. A word with several meanings must take the meaning that fits the scene, never the first dictionary meaning.
+- 'Move!' / 'Come on, move' when people are late or hurrying = မြန်မြန်လုပ် / သွားကြစို့ / လာလာ မြန်မြန် — NEVER ဖယ်စမ်း (that means 'get out of my way'). 'We're late' = နောက်ကျနေပြီ.
+EN: Move, we're late!
+MY: မြန်မြန်လုပ် နောက်ကျနေပြီ
+EN: Come on, let's go, we're gonna be late.
+MY: လာလာ သွားကြစို့ နောက်ကျတော့မယ်
 - Do NOT use the Myanmar punctuation marks ၊ or ။ anywhere. Separate
   phrases with a space instead. No full stops at the end of lines.
 '''
