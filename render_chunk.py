@@ -63,6 +63,8 @@ def build_cmd(man, source, png_dir, out):
     inputs += ["-ss", str(w0), "-t", str(w1 - w0), "-i", str(source)]
     for c in man["cues"]:
         inputs += ["-i", str(pathlib.Path(png_dir) / c["png"])]
+    if man.get("logo"):
+        inputs += ["-i", str(pathlib.Path(png_dir) / man["logo"])]
     W, H = plan["W"], plan["H"]
     fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
           ":flags=lanczos,setsar=1,"
@@ -77,8 +79,9 @@ def build_cmd(man, source, png_dir, out):
         w1 - w0) if plan["blur"] else None
     if blur_expr:
         fc.append(f"{base}split[ba][bb]")
+        br = plan.get("blur_r") or max(1, min(20, plan["bh"] // 4 - 1))
         fc.append(f"[bb]crop={plan['bw']}:{plan['bh']}:"
-                  f"{plan['bx']}:{plan['by']},boxblur=20:2[blur]")
+                  f"{plan['bx']}:{plan['by']},boxblur={br}:2[blur]")
         fc.append(f"[ba][blur]overlay={plan['bx']}:{plan['by']}:"
                   f"enable='{blur_expr}'[vb]")
         base = "[vb]"
@@ -89,10 +92,20 @@ def build_cmd(man, source, png_dir, out):
                   f"enable='between(t,{max(0.0, c['start']):.3f},"
                   f"{c['end']:.3f})'{out_lbl}")
         base = out_lbl
+    if man.get("logo"):
+        fc.append(f"{base}[{len(man['cues']) + 1}:v]overlay="
+                  f"{plan.get('logo_x', 0)}:{plan.get('logo_y', 0)}"
+                  "[vlogo]")
+        base = "[vlogo]"
+    vol = float(plan.get("volume", 1.0) or 1.0)
+    if plan["audio"] and abs(vol - 1.0) > 0.001:
+        fc.append(f"[0:a]volume={vol:.3f}[aout]")
     cmd = (["ffmpeg", "-y", "-loglevel", "error"] + inputs +
            ["-filter_complex", ";".join(fc), "-map", base])
     if plan["audio"]:
-        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "96k"]
+        cmd += ["-map",
+                "[aout]" if abs(vol - 1.0) > 0.001 else "0:a:0",
+                "-c:a", "aac", "-b:a", "96k"]
     cmd += ["-c:v", "libx264", "-preset", "superfast", "-crf", "21",
             "-maxrate", plan["MAXRATE"],
             "-bufsize", str(int(plan["MAXRATE"][:-1]) * 2) + "k",
