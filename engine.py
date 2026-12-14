@@ -414,6 +414,34 @@ def load_jobfix_segs(job_id):
     return segs
 
 
+def load_segs_chunks(pages, expect_n=None):
+    """Load full edited segs from app-written chunk pages.
+
+    The editor publishes its exact current cues (deletions/edits/
+    splits included) to chunk pages because a full cue list exceeds
+    one Telegraph page. Any unreadable/malformed chunk, or a count
+    mismatch vs the ticket's segs_n, returns [] so the caller falls
+    back instead of rendering a partial cue list."""
+    if not isinstance(pages, list) or not pages:
+        return []
+    segs = []
+    for page in pages:
+        payload = _telegraph_read_json(page)
+        if not isinstance(payload, dict):
+            print("segs chunk unreadable:", page, flush=True)
+            return []
+        chunk = payload.get("segs")
+        if not isinstance(chunk, list):
+            print("segs chunk has no segs:", page, flush=True)
+            return []
+        segs.extend(chunk)
+    if expect_n is not None and len(segs) != int(expect_n):
+        print(f"segs chunks count {len(segs)} != ticket {expect_n}",
+              flush=True)
+        return []
+    return segs
+
+
 def _telegraph_create(title, payload):
     """Create one Telegraph page holding payload JSON in <pre> nodes.
     Returns page path or None. Telegraph caps content ~64 KB, so
@@ -3156,10 +3184,21 @@ def main_render():
         print(f"no export ticket for job {JOB_ID}", flush=True)
         sys.exit(2)
     segs = []
-    for s in entry.get("segs") or []:
+    # Edited cues first: chunk pages hold the editor's exact current
+    # cue list. Ticket segs / JobFix are fallbacks only.
+    for s in load_segs_chunks(entry.get("segs_chunks"),
+                              entry.get("segs_n")):
         segs.append({"start": float(s.get("start", 0)),
                      "end": float(s.get("end", 0)),
                      "en": s.get("en", ""), "my": s.get("my", "")})
+    if segs:
+        print(f"render segs from export chunks: {len(segs)}",
+              flush=True)
+    if not segs:
+        for s in entry.get("segs") or []:
+            segs.append({"start": float(s.get("start", 0)),
+                         "end": float(s.get("end", 0)),
+                         "en": s.get("en", ""), "my": s.get("my", "")})
     if not segs:
         # Empty-segs ticket (too big for Telegraph): use the exact
         # JobFix segs shown in the editor. Release job.json is only
