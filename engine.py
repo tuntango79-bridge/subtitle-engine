@@ -127,7 +127,8 @@ DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.0, "blur_y": 0.7275,
                "blur_w": 1.0, "blur_h": 0.09, "font_size": 3.2,
                "font_colour": "#ffffff", "caption_bg": False,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
-               "logo_x": 0.72, "logo_y": 0.02, "volume": 1.0,
+               "logo_x": 0.72, "logo_y": 0.02, "logo_colour": "#ffffff",
+               "logo_style": "pill", "logo_bg": True, "volume": 1.0,
                "glossary": "", "sample": False}
 
 
@@ -150,6 +151,11 @@ def normalize_cfg(cfg):
         cfg["volume"] = 1.0
     cfg["caption_bg"] = bool(cfg.get("caption_bg"))
     cfg["logo_enable"] = bool(cfg.get("logo_enable", True))
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(cfg.get("logo_colour") or "")):
+        cfg["logo_colour"] = "#ffffff"
+    if cfg.get("logo_style") not in ("pill", "outline", "shadow", "gradient"):
+        cfg["logo_style"] = "pill"
+    cfg["logo_bg"] = cfg.get("logo_bg") is not False
     cfg["logo_text"] = str(cfg.get("logo_text") or "")[:40]
     for k, d in (("logo_x", 0.72), ("logo_y", 0.02)):
         try:
@@ -1465,10 +1471,11 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
 
 
 def render_logo_png(cfg, W, H, path):
-    """Text logo PNG (transparent, pill bg) or None. Myanmar text via
-    Noto Sans Myanmar + raqm exactly like subtitle PNGs; Latin runs
-    via DejaVu. Position applied by ffmpeg overlay (logo_x/logo_y
-    fractions of canvas, top-left)."""
+    """Text logo PNG (transparent) or None. Styles: pill / outline /
+    shadow / gradient, colour + pill-bg from cfg (logo_colour,
+    logo_style, logo_bg). Myanmar text via Noto Sans Myanmar + raqm
+    exactly like subtitle PNGs; Latin runs via DejaVu. Position
+    applied by ffmpeg overlay (logo_x/logo_y fractions, top-left)."""
     cfg = normalize_cfg(cfg)
     text = cfg["logo_text"].strip()
     if not cfg["logo_enable"] or not text:
@@ -1490,22 +1497,50 @@ def render_logo_png(cfg, W, H, path):
             parts.append((cur, cur_la)); cur, cur_la = ch, la
     if cur:
         parts.append((cur, cur_la))
+    style = cfg["logo_style"]
+    hexcol = cfg["logo_colour"].lstrip("#")
+    colour = tuple(int(hexcol[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+    stroke = max(3, size // 5) if style == "outline" else max(2, size // 8)
     tw = sum((f_la if la else f_my).getlength(x) for x, la in parts)
-    stroke = max(2, size // 8)
     pad_x, pad_y = int(size * 0.55), int(size * 0.30)
-    w, h = int(tw + pad_x * 2), int(size * 1.45 + pad_y * 2)
+    extra = size // 6 if style == "shadow" else 0
+    w = int(tw + pad_x * 2 + stroke * 2 + extra)
+    h = int(size * 1.45 + pad_y * 2 + extra)
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle([0, 0, w - 1, h - 1], radius=h // 2,
-                        fill=(0, 0, 0, 110))
-    asc_my, _ = f_my.getmetrics(); asc_la, _ = f_la.getmetrics()
-    x = pad_x
-    for txt, la in parts:
-        f = f_la if la else f_my
-        d.text((x, pad_y + (0 if la else asc_la - asc_my) * 0),
-               txt, font=f, fill=(255, 255, 255, 255),
-               stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
-        x += f.getlength(txt)
+    if cfg["logo_bg"] and style != "gradient":
+        d.rounded_rectangle([0, 0, w - 1 - extra, h - 1 - extra],
+                            radius=(h - extra) // 2, fill=(0, 0, 0, 110))
+
+    def draw_parts(draw, dx, dy, fill, sw, sfill):
+        x = pad_x + stroke + dx
+        for txt, la in parts:
+            f = f_la if la else f_my
+            draw.text((x, pad_y + dy), txt, font=f, fill=fill,
+                      stroke_width=sw, stroke_fill=sfill)
+            x += f.getlength(txt)
+
+    if style == "shadow":
+        draw_parts(d, extra, extra, (0, 0, 0, 200), stroke, (0, 0, 0, 200))
+        draw_parts(d, 0, 0, colour, stroke, (0, 0, 0, 255))
+    elif style == "gradient":
+        # text-shaped mask (with stroke), filled with a horizontal
+        # colour -> pink -> gold gradient, dark outline kept behind
+        draw_parts(d, 0, 0, (0, 0, 0, 255), stroke + 1, (0, 0, 0, 255))
+        mask = Image.new("L", (w, h), 0)
+        draw_parts(ImageDraw.Draw(mask), 0, 0, 255, 0, 255)
+        stops = [colour[:3], (255, 122, 217), (255, 210, 74)]
+        grad = Image.new("RGBA", (w, h))
+        gd = ImageDraw.Draw(grad)
+        for x in range(w):
+            u = x / max(1, w - 1) * (len(stops) - 1)
+            i = min(len(stops) - 2, int(u)); f = u - i
+            gd.line([(x, 0), (x, h)], fill=tuple(
+                int(stops[i][c] + (stops[i + 1][c] - stops[i][c]) * f)
+                for c in range(3)) + (255,))
+        img.paste(grad, (0, 0), mask)
+    else:  # pill / outline
+        draw_parts(d, 0, 0, colour, stroke, (0, 0, 0, 255))
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     img.save(path)
