@@ -636,7 +636,7 @@ def download_hls(master_url, work):
     jobs = list(enumerate(seg_urls))
     if init_url:
         jobs = [(-1, init_url)] + jobs
-    with ThreadPoolExecutor(6) as ex:
+    with ThreadPoolExecutor(16) as ex:
         parts = list(ex.map(fetch, jobs))
     joined = work / "joined.ts"
     with open(joined, "wb") as out:
@@ -662,7 +662,7 @@ def download_hls(master_url, work):
                 if mm: ainit=urllib.parse.urljoin(audio_url,mm.group(1))
         ajobs=list(enumerate(asegs))
         if ainit: ajobs=[(-1,ainit)]+ajobs
-        with ThreadPoolExecutor(6) as ex: aparts=list(ex.map(fetch,ajobs))
+        with ThreadPoolExecutor(16) as ex: aparts=list(ex.map(fetch,ajobs))
         ajoined=work/"ajoined.ts"
         with open(ajoined,"wb") as out:
             for p in aparts: out.write(open(p,"rb").read())
@@ -812,7 +812,7 @@ def make_previews(video, duration, quiet=False):
 def groq_transcribe(wav_path):
     """run_sample2.groq_transcribe with a plain Bearer key (no vault)."""
     file_bytes = pathlib.Path(wav_path).read_bytes()
-    files = {"file": ("audio.wav", file_bytes, "audio/wav")}
+    files = {"file": ("audio.ogg", file_bytes, "audio/ogg")}
     data = {"model": "whisper-large-v3", "response_format": "verbose_json",
             "language": "en",
             "timestamp_granularities[]": ["word", "segment"]}
@@ -835,13 +835,14 @@ def transcribe(wav, duration, cb):
 
     def one(i):
         a = i * CHUNK_S
-        part_wav = chunks_dir / f"c{i:03d}.wav"
+        part_wav = chunks_dir / f"c{i:03d}.ogg"
         # Always re-split: reusing a previous job's chunk (same name,
         # different video) silently transcribes the wrong audio.
         subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(a),
              "-t", str(CHUNK_S), "-i", str(wav), "-vn", "-ar", "16000",
-             "-ac", "1", "-codec:a", "pcm_s16le", str(part_wav)],
+             "-ac", "1", "-c:a", "libopus", "-b:a", "64k",
+             str(part_wav)],
             check=True)
         data = None
         for attempt in range(3):
@@ -1146,7 +1147,7 @@ def gemini_translate(lines, system_text, ckpt_rel=None):
 
     failed = []
     if todo:
-        with ThreadPoolExecutor(max_workers=10) as ex:
+        with ThreadPoolExecutor(max_workers=14) as ex:
             for item, fut in [(it, ex.submit(run_batch, it))
                               for it in todo]:
                 try:
@@ -1968,7 +1969,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         deadline = time.time() + 600
         found = {}
         while time.time() < deadline:
-            time.sleep(10)
+            time.sleep(5)
             assets = {a["name"]: a for a in list_assets(rel)}
             got = want & set(assets)
             cb(0.05 + 0.8 * len(got) / len(parts))
@@ -2494,7 +2495,7 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
         deadline = time.time() + timeout_s
         found = {}
         while time.time() < deadline:
-            time.sleep(10)
+            time.sleep(5)
             assets = {a["name"]: a for a in list_assets(rel)}
             got = want & set(assets)
             PROG.update(71 + 8 * len(got) / nch,
@@ -2502,12 +2503,14 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
             print(f"align matrix: {len(got)}/{nch} chunks",
                   flush=True)
             if got == want:
-                for i in range(nch):
+                def _dl(i):
                     dest = WORK / f"align_words_{i}.json"
                     download_asset(assets[f"align_words_{i}.json"],
                                    dest)
-                    found[i] = json.loads(
+                    return i, json.loads(
                         dest.read_text(encoding="utf-8"))
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    found = dict(ex.map(_dl, range(nch)))
                 return found
         print("align matrix timed out", flush=True)
         return None
@@ -2516,7 +2519,7 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
         return None
 
 
-def align_segs_scicom(video, segs):
+def align_segs_scicom(video, segs, matrix_results=None):
     """Word-by-word forced alignment (Scicom Whisper-Large-V3-Turbo),
     the proven manual method, now automatic in draft: 12 chunks with
     boundaries from the draft segs, +0.19s perceptual offset, cue
@@ -2543,7 +2546,9 @@ def align_segs_scicom(video, segs):
         nworkers = max(1, min(
             int(os.environ.get("ALIGN_WORKERS", "2")),
             os.cpu_count() or 1, len(tasks)))
-        results = _align_matrix(video, segs) or {}
+        # matrix_results: pre-dispatched in parallel with
+        # translation (align needs only EN cues, not MY text)
+        results = matrix_results or _align_matrix(video, segs) or {}
         if results:
             print("align: matrix results used", flush=True)
         try:
@@ -2677,6 +2682,32 @@ def main_draft():
 
     preview_thread = threading.Thread(target=_preview_bg, daemon=True)
     preview_thread.start()
+    # Upload source+previews in background during ASR/translate/
+    # align instead of serially at the end (source alone can be
+    # ~285MB for 35min, ~1.2GB for 2.5h).
+    upload_box = {}
+    def _upload_bg():
+        try:
+            if os.environ.get("SKIP_UPLOAD"):
+                return
+            rel = gh_release(title)
+            upload_box["rel"] = rel
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                src_fut = ex.submit(upload_asset, rel, video,
+                                    "video/mp4")
+                preview_thread.join()
+                if "error" in preview_box:
+                    raise preview_box["error"]
+                pv_futs = [ex.submit(upload_asset, rel, pv,
+                                     "video/mp4")
+                           for pv in preview_box["paths"]]
+                src_fut.result()
+                upload_box["preview_urls"] = [f.result()
+                                              for f in pv_futs]
+        except Exception as e:
+            upload_box["error"] = e
+    upload_thread = threading.Thread(target=_upload_bg, daemon=True)
+    upload_thread.start()
     data = None
     if not resumed:
         wav = WORK / "audio.wav"
@@ -2721,6 +2752,21 @@ def main_draft():
             _ckpt_upload(ckpt_rel, "cues.json",
                          {"src_url": SRC_URL, "duration": duration,
                           "cues": cues})
+        # Alignment needs only EN cue text+times, translation only
+        # EN text: run the align matrix WHILE translating instead
+        # of serially after (was ~19min serial pre-speed).
+        align_box = {}
+        def _align_bg():
+            try:
+                en_segs = [{"start": c["start"], "end": c["end"],
+                            "en": c["text"]} for c in cues]
+                align_box["results"] = _align_matrix(video, en_segs)
+            except Exception as e:
+                print("align bg failed:", e, flush=True)
+                align_box["results"] = None
+        align_thread = threading.Thread(target=_align_bg, daemon=True)
+        if not os.environ.get("SKIP_ALIGN"):
+            align_thread.start()
         mys = gemini_translate([c["text"] for c in cues], system_text,
                                ckpt_rel)
         segs = [{"start": c["start"], "end": c["end"], "en": c["text"],
@@ -2728,7 +2774,9 @@ def main_draft():
     except Exception as e:
         fail("ဘာသာပြန်", e)
     PROG.update(70, "ဘာသာပြန်ပြီး")
-    segs = align_segs_scicom(video, segs)
+    align_thread.join()
+    segs = align_segs_scicom(video, segs,
+                             matrix_results=align_box.get("results"))
     # Split long/merged cues on EVERY draft, aligned or not
     # (idempotent after alignment: already <=7 MY words).
     segs = _clean_segs(_split_long_segs(segs))
@@ -2749,19 +2797,21 @@ def main_draft():
         print("DRAFT DONE local", flush=True)
         return
     try:
-        rel = gh_release(title)
-        # Uploads are network-bound and independent (distinct asset
-        # names): 4 at once instead of source, then every preview
-        # chunk, then job.json strictly one after another.
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            src_fut = ex.submit(upload_asset, rel, video, "video/mp4")
-            pv_futs = [ex.submit(upload_asset, rel, pv, "video/mp4")
-                       for pv in previews]
-            job_fut = ex.submit(upload_asset, rel, job_path,
-                                "application/json")
-            src_fut.result()
-            preview_urls = [f.result() for f in pv_futs]
-            job_fut.result()
+        upload_thread.join()
+        if "error" in upload_box or "preview_urls" not in upload_box:
+            # background upload failed: redo serially here
+            rel = gh_release(title)
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                src_fut = ex.submit(upload_asset, rel, video,
+                                    "video/mp4")
+                pv_futs = [ex.submit(upload_asset, rel, pv,
+                                     "video/mp4") for pv in previews]
+                src_fut.result()
+                preview_urls = [f.result() for f in pv_futs]
+        else:
+            rel = upload_box["rel"]
+            preview_urls = upload_box["preview_urls"]
+        upload_asset(rel, job_path, "application/json")
         preview_url = preview_urls[0] if preview_urls else None
         gh_put_job_json(job_path)
         publish_job_telegraph(job_path, preview_urls, PREVIEW_CHUNK_S)
