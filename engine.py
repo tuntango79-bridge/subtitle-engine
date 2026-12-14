@@ -1565,7 +1565,7 @@ def _render_plan(video, cfg):
     by = int(H * float(cfg.get("blur_y", 0.7275)))
     bw = int(W * float(cfg.get("blur_w", 1.0)))
     bh = int(H * float(cfg.get("blur_h", 0.09)))
-    band_cy = by + bh // 2 if blur else int(H * 0.90)
+    band_cy = int(H * float(cfg["sub_y"])) if cfg.get("sub_y") is not None else (by + bh // 2 if blur else int(H * 0.90))
     return {"W": W, "H": H, "MAXRATE": MAXRATE, "cw": cw, "ch": ch,
             "cx": cx, "cy": cy, "base_font": base_font,
             "colour": colour, "blur": blur, "bx": bx, "by": by,
