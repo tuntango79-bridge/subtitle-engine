@@ -1,0 +1,55 @@
+name: video-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: false
+        default: "e65f1f8ea4"
+        type: string
+      win_start:
+        required: false
+        default: "300"
+        type: string
+      win_len:
+        required: false
+        default: "300"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  video-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install Python deps
+        run: pip install requests
+      - name: Run video-context translation test
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          JOB_ID: ${{ inputs.job_id }}
+          WIN_START: ${{ inputs.win_start }}
+          WIN_LEN: ${{ inputs.win_len }}
+        run: python video_translate_test.py
+      - name: Upload comparison artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-test-compare
+          path: |
+            video-test-compare.txt
+            video-test-summary.json
+          if-no-files-found: ignore
