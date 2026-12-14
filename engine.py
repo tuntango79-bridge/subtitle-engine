@@ -1423,6 +1423,31 @@ def render_pngs(segs, png_dir, video_w, base_font, colour):
     return made
 
 
+
+def _blur_enable_expr(intervals, span, gap=0.3):
+    """Auto-blur: ffmpeg enable expression covering ONLY the given
+    cue intervals (relative to window/part start), clamped to
+    [0, span], merged across gaps <= gap seconds so the expression
+    stays short. Returns None when no cue falls in the window —
+    caller then adds NO blur at all (blur exists only to cover
+    hardcoded subtitles while our subtitle is on screen)."""
+    ivs = []
+    for s, e in intervals:
+        a, b = max(0.0, float(s)), min(float(span), float(e))
+        if b > a:
+            ivs.append((a, b))
+    if not ivs:
+        return None
+    ivs.sort()
+    merged = [list(ivs[0])]
+    for a, b in ivs[1:]:
+        if a - merged[-1][1] <= gap:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in merged)
+
+
 def _render_plan(video, cfg):
     """Geometry/encode plan for render() and the matrix render.
     `video` may be a local path or an https URL (ffprobe range-reads
@@ -1514,10 +1539,15 @@ def render(video, segs, cfg, duration, cb):
               f"crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,"
               "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
         base = "[v0]"
-        if blur:
+        # Auto-blur: band only while a subtitle cue is on screen in
+        # this window; no cues -> no blur chain at all.
+        blur_expr = _blur_enable_expr(
+            [(s, e) for _, s, e in win_pngs], w1 - w0) if blur else None
+        if blur_expr:
             fc.append(f"{base}split[ba][bb]")
             fc.append(f"[bb]crop={bw}:{bh}:{bx}:{by},boxblur=20:2[blur]")
-            fc.append(f"[ba][blur]overlay={bx}:{by}[vb]")
+            fc.append(f"[ba][blur]overlay={bx}:{by}:"
+                      f"enable='{blur_expr}'[vb]")
             base = "[vb]"
         for j, (p, s, e) in enumerate(win_pngs):
             out = f"[s{j}]"
