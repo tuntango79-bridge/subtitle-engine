@@ -123,9 +123,40 @@ MY: ဒီပွဲက အရမ်း စည်တယ်ကွာ၊ လူတ�
   phrases with a space instead. No full stops at the end of lines.
 '''
 
-DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.0, "blur_y": 0.685,
-               "blur_w": 1.0, "blur_h": 0.175, "font_size": 3.2,
-               "font_colour": "#ffffff", "glossary": "", "sample": False}
+DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.0, "blur_y": 0.7275,
+               "blur_w": 1.0, "blur_h": 0.09, "font_size": 3.2,
+               "font_colour": "#ffffff", "caption_bg": False,
+               "logo_enable": True, "logo_text": "ကောင်းထက်",
+               "logo_x": 0.72, "logo_y": 0.02, "volume": 1.0,
+               "glossary": "", "sample": False}
+
+
+def normalize_cfg(cfg):
+    """Settings migration + clamps. Old big blur band (h=0.175, the
+    former default) shrinks to one subtitle line (h=0.09) keeping
+    the band centre — a genuinely customised height is respected."""
+    cfg = {**DEFAULT_CFG, **(cfg or {})}
+    try:
+        bh = float(cfg.get("blur_h", 0.09))
+        if abs(bh - 0.175) < 0.001:
+            cy = float(cfg.get("blur_y", 0.685)) + bh / 2
+            cfg["blur_h"] = 0.09
+            cfg["blur_y"] = max(0.0, min(0.91, cy - 0.045))
+    except Exception:
+        pass
+    try:
+        cfg["volume"] = min(2.0, max(0.0, float(cfg.get("volume", 1.0))))
+    except Exception:
+        cfg["volume"] = 1.0
+    cfg["caption_bg"] = bool(cfg.get("caption_bg"))
+    cfg["logo_enable"] = bool(cfg.get("logo_enable", True))
+    cfg["logo_text"] = str(cfg.get("logo_text") or "")[:40]
+    for k, d in (("logo_x", 0.72), ("logo_y", 0.02)):
+        try:
+            cfg[k] = min(0.98, max(0.0, float(cfg.get(k, d))))
+        except Exception:
+            cfg[k] = d
+    return cfg
 
 
 # ------------------------------------------------------------- settings
@@ -199,12 +230,12 @@ def load_settings():
                         cfg[k] = obj[k]
                 print(f"settings loaded: sample={cfg.get('sample')}",
                       flush=True)
-                return cfg
+                return normalize_cfg(cfg)
         print("settings: no settings object found, using defaults",
               flush=True)
     except Exception as e:
         print("settings fetch failed, using defaults:", e, flush=True)
-    return cfg
+    return normalize_cfg(cfg)
 
 
 # ------------------------------------------------------------- telegram
@@ -714,6 +745,7 @@ def make_preview(video, out, duration=None, start=0):
     """Editor preview chunk: same 9:16 centre-crop as the final
     render, 480x854, crf 28, 800 kbps cap, aac 64k audio when the
     source has any. start/duration select the chunk window."""
+    cfg = normalize_cfg(cfg)
     sw, sh, _ = ffprobe(video)
     sar = probe_sar(video)
     nw = max(2, int(sw * sar) // 2 * 2)
@@ -1323,7 +1355,7 @@ def _hex_rgb(h):
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
 
 
-def render_pngs(segs, png_dir, video_w, base_font, colour):
+def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
     """prod.render_pngs2: FastMM-style PNG subs, NEVER truncated — the
     font shrinks until the cue fits 2 lines (more only at floor size)."""
     from PIL import Image, ImageDraw, ImageFont
@@ -1407,6 +1439,14 @@ def render_pngs(segs, png_dir, video_w, base_font, colour):
         h = lh * len(lines) + stroke * 2 + 8
         img = Image.new("RGBA", (video_w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
+        if bg:
+            widest = max(line_w(x) for x in lines)
+            pad_x, pad_y = int(size * 0.45), int(size * 0.18)
+            x0 = max(0, (video_w - widest) / 2 - pad_x)
+            x1 = min(video_w, (video_w + widest) / 2 + pad_x)
+            d.rounded_rectangle([x0, pad_y, x1, h - pad_y],
+                                radius=int(size * 0.35),
+                                fill=(0, 0, 0, 150))
         y = stroke + 2
         for line in lines:
             x = (video_w - line_w(line)) / 2
@@ -1422,6 +1462,54 @@ def render_pngs(segs, png_dir, video_w, base_font, colour):
         made.append((p, s["start"], s["end"]))
     return made
 
+
+
+def render_logo_png(cfg, W, H, path):
+    """Text logo PNG (transparent, pill bg) or None. Myanmar text via
+    Noto Sans Myanmar + raqm exactly like subtitle PNGs; Latin runs
+    via DejaVu. Position applied by ffmpeg overlay (logo_x/logo_y
+    fractions of canvas, top-left)."""
+    cfg = normalize_cfg(cfg)
+    text = cfg["logo_text"].strip()
+    if not cfg["logo_enable"] or not text:
+        return None
+    from PIL import Image, ImageDraw, ImageFont
+    size = max(16, int(H * 0.030))
+    try:
+        f_my = ImageFont.truetype(MY_FONT, size,
+                                  layout_engine=ImageFont.Layout.RAQM)
+    except Exception:
+        f_my = ImageFont.truetype(MY_FONT, size)
+    f_la = ImageFont.truetype(LA_FONT, size)
+    parts, cur, cur_la = [], "", None
+    for ch in text:
+        la = ord(ch) < 0x1000
+        if cur_la is None or la == cur_la:
+            cur += ch; cur_la = la
+        else:
+            parts.append((cur, cur_la)); cur, cur_la = ch, la
+    if cur:
+        parts.append((cur, cur_la))
+    tw = sum((f_la if la else f_my).getlength(x) for x, la in parts)
+    stroke = max(2, size // 8)
+    pad_x, pad_y = int(size * 0.55), int(size * 0.30)
+    w, h = int(tw + pad_x * 2), int(size * 1.45 + pad_y * 2)
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([0, 0, w - 1, h - 1], radius=h // 2,
+                        fill=(0, 0, 0, 110))
+    asc_my, _ = f_my.getmetrics(); asc_la, _ = f_la.getmetrics()
+    x = pad_x
+    for txt, la in parts:
+        f = f_la if la else f_my
+        d.text((x, pad_y + (0 if la else asc_la - asc_my) * 0),
+               txt, font=f, fill=(255, 255, 255, 255),
+               stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
+        x += f.getlength(txt)
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(path)
+    return path
 
 
 def _blur_enable_expr(intervals, span, gap=0.3):
@@ -1474,14 +1562,18 @@ def _render_plan(video, cfg):
     colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
     blur = bool(cfg.get("blur_enable", True))
     bx = int(W * float(cfg.get("blur_x", 0.0)))
-    by = int(H * float(cfg.get("blur_y", 0.685)))
+    by = int(H * float(cfg.get("blur_y", 0.7275)))
     bw = int(W * float(cfg.get("blur_w", 1.0)))
-    bh = int(H * float(cfg.get("blur_h", 0.175)))
+    bh = int(H * float(cfg.get("blur_h", 0.09)))
     band_cy = by + bh // 2 if blur else int(H * 0.90)
     return {"W": W, "H": H, "MAXRATE": MAXRATE, "cw": cw, "ch": ch,
             "cx": cx, "cy": cy, "base_font": base_font,
             "colour": colour, "blur": blur, "bx": bx, "by": by,
             "bw": bw, "bh": bh, "band_cy": band_cy,
+            "volume": cfg["volume"], "caption_bg": cfg["caption_bg"],
+            "blur_r": max(1, min(20, bh // 4 - 1)),
+            "logo_x": int(W * cfg["logo_x"]),
+            "logo_y": int(H * cfg["logo_y"]),
             "audio": has_audio(video)}
 
 
@@ -1522,7 +1614,13 @@ def render(video, segs, cfg, duration, cb):
     bw, bh, band_cy = plan["bw"], plan["bh"], plan["band_cy"]
     audio = plan["audio"]
     pngs = render_pngs(segs, WORK / "pngs", W, plan["base_font"],
-                       plan["colour"])
+                       plan["colour"],
+                       bg=plan.get("caption_bg", False))
+    logo_png = render_logo_png(cfg, W, H, WORK / "pngs" / "logo.png")
+    if logo_png:
+        from PIL import Image as _Im
+        plan["logo_x"] = max(0, min(plan["logo_x"],
+                                    W - _Im.open(logo_png).width))
     WIN = 300.0
     nwin = max(1, int(duration // WIN) + (1 if duration % WIN > 0.5 else 0))
     parts = [WORK / f"part{wi:03d}.mp4" for wi in range(nwin)]
@@ -1534,6 +1632,8 @@ def render(video, segs, cfg, duration, cb):
         inputs = ["-ss", str(w0), "-t", str(w1 - w0), "-i", str(video)]
         for p, _, _ in win_pngs:
             inputs += ["-i", str(p)]
+        if logo_png:
+            inputs += ["-i", str(logo_png)]
         fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
               ":flags=lanczos,setsar=1,"
               f"crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,"
@@ -1545,7 +1645,8 @@ def render(video, segs, cfg, duration, cb):
             [(s, e) for _, s, e in win_pngs], w1 - w0) if blur else None
         if blur_expr:
             fc.append(f"{base}split[ba][bb]")
-            fc.append(f"[bb]crop={bw}:{bh}:{bx}:{by},boxblur=20:2[blur]")
+            fc.append(f"[bb]crop={bw}:{bh}:{bx}:{by},"
+                      f"boxblur={plan['blur_r']}:2[blur]")
             fc.append(f"[ba][blur]overlay={bx}:{by}:"
                       f"enable='{blur_expr}'[vb]")
             base = "[vb]"
@@ -1554,11 +1655,20 @@ def render(video, segs, cfg, duration, cb):
             fc.append(f"{base}[{j + 1}:v]overlay=(W-w)/2:{band_cy}-h/2:"
                       f"enable='between(t,{max(0.0, s):.3f},{e:.3f})'{out}")
             base = out
+        if logo_png:
+            fc.append(f"{base}[{len(win_pngs) + 1}:v]overlay="
+                      f"{plan['logo_x']}:{plan['logo_y']}[vlogo]")
+            base = "[vlogo]"
+        vol = plan.get("volume", 1.0)
+        if audio and abs(vol - 1.0) > 0.001:
+            fc.append(f"[0:a]volume={vol:.3f}[aout]")
         part = parts[wi]
         cmd = (["ffmpeg", "-y", "-loglevel", "error"] + inputs +
                ["-filter_complex", ";".join(fc), "-map", base])
         if audio:
-            cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "96k"]
+            cmd += ["-map",
+                    "[aout]" if abs(vol - 1.0) > 0.001 else "0:a:0",
+                    "-c:a", "aac", "-b:a", "96k"]
         cmd += ["-c:v", "libx264", "-preset", "superfast", "-crf", "21",
                 "-maxrate", MAXRATE,
                 "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
@@ -1735,10 +1845,12 @@ def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name):
             "plan": {k: plan[k] for k in
                      ("W", "H", "MAXRATE", "cw", "ch", "cx", "cy",
                       "blur", "bx", "by", "bw", "bh", "band_cy",
-                      "audio")}}
+                      "volume", "logo_x", "logo_y", "blur_r", "audio")},
+            "logo": "logo.png" if plan.get("logo_png") else None}
 
 
-def _build_bundles(token, parts, pngs, plan, src_url, src_name):
+def _build_bundles(token, parts, pngs, plan, src_url, src_name,
+                   logo_png=None):
     """One zip per part: manifest.json + that part's subtitle PNGs."""
     bdir = WORK / "render_bundles"
     bdir.mkdir(exist_ok=True)
@@ -1751,6 +1863,8 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name):
                        json.dumps(man, ensure_ascii=False))
             for c in man["cues"]:
                 z.write(WORK / "pngs" / c["png"], f"pngs/{c['png']}")
+            if logo_png:
+                z.write(logo_png, "pngs/logo.png")
         bundles.append(zp)
     return bundles
 
@@ -1781,9 +1895,17 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             return None  # short video: local render beats startup
         plan = _render_plan(src_url, cfg)
         pngs = render_pngs(segs, WORK / "pngs", plan["W"],
-                           plan["base_font"], plan["colour"])
+                           plan["base_font"], plan["colour"],
+                           bg=plan.get("caption_bg", False))
+        logo_png = render_logo_png(cfg, plan["W"], plan["H"],
+                                   WORK / "pngs" / "logo.png")
+        plan["logo_png"] = bool(logo_png)
+        if logo_png:
+            from PIL import Image as _Im
+            plan["logo_x"] = max(0, min(plan["logo_x"],
+                                        plan["W"] - _Im.open(logo_png).width))
         bundles = _build_bundles(token, parts, pngs, plan, src_url,
-                                 src_name)
+                                 src_name, logo_png=logo_png)
         print(f"render matrix: {len(parts)} parts, span "
               f"{parts[0][1] - parts[0][0]:.0f}s, token {token}",
               flush=True)
@@ -2626,7 +2748,44 @@ def main_draft():
     print("DRAFT DONE", preview_url, flush=True)
 
 
-def deliver_video_file(path):
+def prepare_cover(entry, out_video, duration):
+    """Cover/thumbnail for delivery: user's uploaded image
+    (ticket cover_b64, canvas-downscaled in the app to <=~40KB
+    base64) else a frame at ticket cover_time / 10% duration.
+    Returns cover.jpg path in WORK or None — never fatal."""
+    import base64 as _b64
+    cover = WORK / "cover.jpg"
+    try:
+        b64 = (entry or {}).get("cover_b64") or ""
+        if b64 and len(b64) <= 200000:
+            raw = _b64.b64decode(b64, validate=False)
+            if len(raw) > 1000:
+                tmp = WORK / "cover_in.bin"
+                tmp.write_bytes(raw)
+                subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i",
+                     str(tmp), "-vf", "scale='min(720,iw)':-2",
+                     "-q:v", "3", str(cover)],
+                    check=True, timeout=60)
+                if cover.exists() and cover.stat().st_size > 1000:
+                    print("cover: user image", flush=True)
+                    return cover
+        t = float((entry or {}).get("cover_time") or 0) or \
+            max(1.0, (duration or 100) * 0.10)
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(t),
+             "-i", str(out_video), "-frames:v", "1",
+             "-vf", "scale='min(720,iw)':-2", "-q:v", "3",
+             str(cover)], check=True, timeout=120)
+        if cover.exists() and cover.stat().st_size > 1000:
+            print(f"cover: auto frame at {t:.1f}s", flush=True)
+            return cover
+    except Exception as e:
+        print("cover failed (export continues):", e, flush=True)
+    return None
+
+
+def deliver_video_file(path, cover=None):
     """Send a finished video to CHAT_ID as ONE Telegram file through
     a LOCAL Bot API server (2 GB limit) instead of the cloud Bot API
     (50 MB). Needs the TG_API_ID / TG_API_HASH secrets and docker on
@@ -2647,10 +2806,13 @@ def deliver_video_file(path):
     # proper playable video instead of a blank file tile at 0:00.
     thumb = path.parent / "thumb.jpg"
     try:
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
-                        "-ss", "10", "-i", str(path),
-                        "-frames:v", "1", "-vf", "scale=320:-2",
-                        str(thumb)], check=True, timeout=120)
+        src_img = str(cover) if cover else str(path)
+        cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+        if not cover:
+            cmd += ["-ss", "10"]
+        cmd += ["-i", src_img, "-frames:v", "1",
+                "-vf", "scale=320:-2", str(thumb)]
+        subprocess.run(cmd, check=True, timeout=120)
     except Exception as e:
         print("thumbnail failed:", e, flush=True)
         thumb = None
@@ -2743,6 +2905,23 @@ def deliver_video_file(path):
             if not res.get("ok"):
                 print("local sendVideo (upload) response:",
                       str(res)[:500], flush=True)
+        if res.get("ok") and cover:
+            try:
+                cp = pathlib.Path(cover).resolve()
+                if cp.parent != path.parent:
+                    import shutil as _sh
+                    _sh.copyfile(cp, path.parent / cp.name)
+                    cp = path.parent / cp.name
+                pr = requests.post(
+                    f"{local}/sendPhoto",
+                    data={"chat_id": str(CHAT_ID),
+                          "photo": f"file:///work/{cp.name}",
+                          "caption": "🖼 Cover"},
+                    timeout=300)
+                print("cover sendPhoto ok:",
+                      pr.json().get("ok"), flush=True)
+            except Exception as e:
+                print("cover photo failed:", e, flush=True)
         return bool(res.get("ok"))
     except Exception as e:
         print("local delivery error:", e, flush=True)
@@ -2902,9 +3081,9 @@ def main_render():
         if segs:
             print(f"render segs from JobFix: {len(segs)}",
                   flush=True)
-    cfg = dict(DEFAULT_CFG)
-    if isinstance(entry.get("settings"), dict):
-        cfg.update(entry["settings"])
+    cfg = normalize_cfg(entry.get("settings")
+                        if isinstance(entry.get("settings"), dict)
+                        else {})
     title = str(entry.get("title") or JOB_ID)
     telegraph_upsert_status({"stage": "rendering", "pct": 5,
                              "label": "Export စတင်နေတယ်"})
@@ -3021,9 +3200,10 @@ def main_render():
                              "pct": 97, "label": "Bot ကို ပို့နေတယ်",
                              "result": video_url})
     PROG.update(97, "Bot ကို ပို့နေတယ်")
+    cover = prepare_cover(entry, out, duration)
     delivered = False
     try:
-        delivered = deliver_video_file(out)
+        delivered = deliver_video_file(out, cover=cover)
     except Exception as e:
         print("local delivery failed:", e, flush=True)
     fields = {"title": title, "stage": "done", "pct": 100,
