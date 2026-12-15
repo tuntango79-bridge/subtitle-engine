@@ -5,28 +5,41 @@ on:
       job_id:
         required: true
         type: string
+      chunks:
+        required: false
+        type: string
+        default: "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]"
 permissions:
   contents: write
 jobs:
   align:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # A chunk is ~150-280s of audio; setup+align should finish in
+    # ~6min. 15min cap kills a crawling runner and frees its
+    # concurrency slot (engine already races fresh runners for
+    # missing chunks at 4/6/10min). Was 40.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+        chunk: ${{ fromJSON(inputs.chunks) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scicom_chunk.py
+            align-requirements.txt
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: align-requirements.txt
       - name: install
         run: |
-          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet transformers safetensors soundfile huggingface_hub
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install --quiet -r align-requirements.txt
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
       - name: Cache HF align model
+        id: hfcache
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
@@ -39,6 +52,11 @@ jobs:
           curl -sL -o "$MEDIA" "https://github.com/${{ github.repository }}/releases/download/job-${{ inputs.job_id }}/$MEDIA"
           ls -la align_input.json "$MEDIA"
       - name: align chunk
+        env:
+          # Cache hit = model already local; offline skips HF hub
+          # freshness checks on every one of ~32 runners.
+          HF_HUB_OFFLINE: ${{ steps.hfcache.outputs.cache-hit == 'true' && '1' || '0' }}
+          TRANSFORMERS_OFFLINE: ${{ steps.hfcache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: python scicom_chunk.py ${{ matrix.chunk }}
       - name: upload result
         env:
