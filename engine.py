@@ -25,7 +25,8 @@ source from release job-<JOB_ID>, render the final video with the
 edited values, upload output.mp4 + subtitles.srt to the same release,
 status page upserted to stage "done".
 """
-import base64, codecs, difflib, glob, html, json, os, re, subprocess, zipfile
+import base64, codecs, difflib, glob, hashlib, html, json, os, random
+import re, subprocess, zipfile
 import sys, threading, time, urllib.parse, uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -45,7 +46,15 @@ SETTINGS_URL = os.environ.get("SETTINGS_URL", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 MESSAGE_ID = os.environ.get("MESSAGE_ID") or None
 SRC_URL = os.environ.get("SRC_URL", "")
-JOB_ID = os.environ.get("JOB_ID", "job")
+JOB_ID = (os.environ.get("JOB_ID") or "").strip()
+if not JOB_ID:
+    # Manual dispatch often passes job_id="" — an empty id made the
+    # checkpoint release tag literally "job-". Derive a stable id
+    # from the source URL instead: same link -> same job/release,
+    # so checkpoints resume across reruns. (Watcher/app jobs always
+    # pass a real JOB_ID and are unaffected.)
+    JOB_ID = (hashlib.sha1(SRC_URL.encode()).hexdigest()[:10]
+              if SRC_URL else "job")
 MODE = (os.environ.get("MODE") or "draft").strip().lower()
 TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
 STATUS_PATH = os.environ.get("STATUS_PATH", "")
@@ -843,8 +852,140 @@ def make_previews(video, duration, quiet=False):
 
 
 # ------------------------------------------------------------------ ASR
+# Groq free tier (whisper-large-v3): 20 RPM, 2,000 RPD, 7,200 audio
+# seconds/hour, 28,800 audio seconds/day (org-level). A 240 s chunk
+# costs 240 audio-seconds, so 8 parallel chunks + retries can trip
+# the per-minute / per-hour limits even when the day is fine — the
+# old code retried 3x at 15/30 s and then failed the whole film.
+# Now: start at 4 parallel, halve on every 429, honour Retry-After,
+# exponential backoff with jitter, up to 6 attempts per chunk over
+# several minutes, and checkpoint finished chunks to the job release
+# so a rerun never re-spends ASR quota on done audio.
+_GROQ_MAX_ATTEMPTS = 6
+# Retry-After beyond this is an hourly/daily quota wall, not a
+# per-minute blip: waiting it out would burn the runner for nothing.
+_GROQ_QUOTA_WAIT_S = 900
+
+
+class GroqHTTPError(requests.HTTPError):
+    """Groq HTTP failure carrying what distinguishes a per-minute
+    rate limit (wait, then it works) from an hourly/daily quota
+    wall (waiting minutes will NOT help): status, Retry-After,
+    x-ratelimit-* headers and the error body. `kind` is one of
+    "rate" (per-minute), "hourly", "daily", "http"."""
+
+    def __init__(self, status, retry_after=None, headers=None,
+                 body=""):
+        self.status = status
+        self.retry_after = retry_after
+        self.headers = headers or {}
+        self.body = (body or "")[:500]
+        self.kind = _groq_429_kind(status, retry_after, self.body)
+        super().__init__(self._describe())
+
+    def _describe(self):
+        if self.kind == "daily":
+            head = ("Groq နေ့စဉ် quota ကုန်ပြီ (daily quota "
+                    "exhausted) — ဒီနေ့ ထပ်ကြိုးစားလည်း မရပါ၊ "
+                    "quota reset ပြီးမှ ပြန် run ပါ")
+        elif self.kind == "hourly":
+            head = ("Groq တစ်နာရီ quota ပြည့်ပြီ (hourly audio-"
+                    "seconds limit) — ခဏ စောင့်ပြီးမှ ပြန် run ပါ")
+        elif self.kind == "rate":
+            head = ("Groq အရှိန် ကန့်သတ်ချက် (per-minute rate "
+                    "limit) — စောင့်ပြီး ပြန်ကြိုးစားပေမယ့် မရသေးပါ")
+        else:
+            head = f"Groq HTTP {self.status}"
+        bits = [head, f"status={self.status}"]
+        if self.retry_after is not None:
+            bits.append(f"retry_after={self.retry_after}s")
+        for k in ("x-ratelimit-remaining-requests",
+                  "x-ratelimit-reset-requests",
+                  "x-ratelimit-remaining-tokens",
+                  "x-ratelimit-reset-tokens"):
+            if self.headers.get(k) is not None:
+                bits.append(f"{k}={self.headers[k]}")
+        if self.body:
+            bits.append(f"body={self.body}")
+        return " | ".join(bits)
+
+
+def _groq_429_kind(status, retry_after, body):
+    """Classify a Groq 429. The error body names the limit it hit
+    (e.g. "... audio seconds per hour (ASH): Limit 7200 ...",
+    "... per day (ASD/RPD) ..."); Retry-After magnitude is the
+    fallback signal: seconds = per-minute, tens of minutes =
+    hourly, hours = daily."""
+    if status != 429:
+        return "http"
+    b = (body or "").lower()
+    if ("per day" in b or "(asd)" in b or "(rpd)" in b
+            or "requests per day" in b
+            or "audio seconds per day" in b):
+        return "daily"
+    if ("per hour" in b or "(ash)" in b
+            or "audio seconds per hour" in b):
+        return "hourly"
+    if retry_after is not None:
+        if retry_after > 3600:
+            return "daily"
+        if retry_after > _GROQ_QUOTA_WAIT_S:
+            return "hourly"
+    return "rate"
+
+
+def _parse_retry_after(headers):
+    ra = (headers or {}).get("retry-after") or \
+        (headers or {}).get("Retry-After")
+    if ra is None:
+        return None
+    try:
+        return max(0.0, float(ra))
+    except (TypeError, ValueError):
+        return None  # HTTP-date form: Groq sends plain seconds
+
+
+class _AdaptiveLimiter:
+    """Dynamic concurrency gate: `limit` chunks may call Groq at
+    once; every 429 halves the limit (min 1) and sets a global
+    cooldown all callers respect, so parallel chunks stop
+    stampeding a limit that just said no."""
+
+    def __init__(self, limit=4):
+        self.limit = max(1, limit)
+        self.active = 0
+        self.cooldown_until = 0.0
+        self.cond = threading.Condition()
+
+    def acquire(self):
+        with self.cond:
+            while True:
+                wait = self.cooldown_until - time.time()
+                if self.active < self.limit and wait <= 0:
+                    self.active += 1
+                    return
+                self.cond.wait(timeout=max(0.05, min(wait, 5.0))
+                               if wait > 0 else None)
+
+    def release(self):
+        with self.cond:
+            self.active -= 1
+            self.cond.notify_all()
+
+    def on_429(self, wait_s):
+        with self.cond:
+            self.limit = max(1, self.limit // 2)
+            self.cooldown_until = max(self.cooldown_until,
+                                      time.time() + wait_s)
+            print(f"Groq 429: concurrency -> {self.limit}, "
+                  f"global cooldown {wait_s:.0f}s", flush=True)
+            self.cond.notify_all()
+
+
 def groq_transcribe(wav_path):
-    """run_sample2.groq_transcribe with a plain Bearer key (no vault)."""
+    """One Groq transcription attempt. Raises GroqHTTPError (with
+    Retry-After/headers/body) on any non-200 instead of the bare
+    raise_for_status that hid WHY a 429 happened."""
     file_bytes = pathlib.Path(wav_path).read_bytes()
     files = {"file": ("audio.ogg", file_bytes, "audio/ogg")}
     data = {"model": "whisper-large-v3", "response_format": "verbose_json",
@@ -854,18 +995,91 @@ def groq_transcribe(wav_path):
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers={"Authorization": f"Bearer {GROQ_KEY}", "User-Agent": UA},
         files=files, data=data, timeout=300)
-    r.raise_for_status()
+    if r.status_code != 200:
+        hdrs = {k.lower(): v for k, v in r.headers.items()}
+        raise GroqHTTPError(r.status_code, _parse_retry_after(hdrs),
+                            hdrs, r.text)
     return r.json()
 
 
-def transcribe(wav, duration, cb):
-    """Groq ASR over 240 s chunks, 8 chunks in parallel (network-bound;
-    sequential chunks wasted most of the draft time on a long video).
-    Chunk order, retries and timestamps are unchanged; cb is only ever
-    called from the main thread as chunks complete."""
+def _groq_chunk_with_retries(part_wav, limiter, idx):
+    """Transcribe one chunk: up to 6 attempts, Retry-After honoured,
+    exponential backoff (15/30/60/120/240 s) + jitter, concurrency
+    halved on each 429. An hourly/daily quota wall (Retry-After
+    beyond ~15 min, or the body naming ASH/ASD/RPD with a long
+    wait) fails fast with a clear quota error instead of burning
+    the runner; a short Retry-After is simply waited out."""
+    last = None
+    for attempt in range(_GROQ_MAX_ATTEMPTS):
+        limiter.acquire()
+        try:
+            return groq_transcribe(part_wav)
+        except GroqHTTPError as e:
+            last = e
+            print(f"ASR chunk {idx} attempt {attempt + 1}/"
+                  f"{_GROQ_MAX_ATTEMPTS}: {e}", flush=True)
+            if e.status == 429:
+                if (e.kind in ("hourly", "daily")
+                        and (e.retry_after or 0) > _GROQ_QUOTA_WAIT_S):
+                    raise  # quota wall: minutes of waiting won't fix
+                wait = max(e.retry_after or 0,
+                           min(240, 15 * 2 ** attempt))
+                wait += random.uniform(0, 5)
+                limiter.on_429(wait)
+            elif e.status >= 500:
+                wait = min(240, 15 * 2 ** attempt) \
+                    + random.uniform(0, 5)
+            else:
+                raise  # 4xx other than 429: retrying cannot help
+        except (requests.Timeout, requests.ConnectionError) as e:
+            last = e
+            wait = min(240, 15 * 2 ** attempt) + random.uniform(0, 5)
+            print(f"ASR chunk {idx} attempt {attempt + 1}: transport "
+                  f"error {e} — waiting {wait:.0f}s", flush=True)
+        finally:
+            limiter.release()
+        if attempt < _GROQ_MAX_ATTEMPTS - 1:
+            time.sleep(wait)
+    raise last
+
+
+def transcribe(wav, duration, cb, ckpt_rel=None):
+    """Groq ASR over 240 s chunks, adaptively parallel (start 4,
+    halve on 429). Finished chunks are checkpointed to the job
+    release (asr-progress.json, keyed by src_url+duration) after
+    each chunk, so a rerun after a quota wall redoes only the
+    missing audio. cb is only ever called from the main thread."""
     chunks_dir = WORK / "chunks"
     chunks_dir.mkdir(exist_ok=True)
     n = max(1, int(duration // CHUNK_S) + (1 if duration % CHUNK_S > 1 else 0))
+    results = [None] * n
+    if ckpt_rel is not None:
+        cand = _ckpt_download(ckpt_rel, "asr-progress.json")
+        if (cand and cand.get("src_url") == SRC_URL
+                and cand.get("chunk_s") == CHUNK_S
+                and abs(float(cand.get("duration") or 0)
+                        - float(duration)) < 2):
+            for k, v in (cand.get("chunks") or {}).items():
+                if str(k).isdigit() and int(k) < n and v:
+                    results[int(k)] = (int(k) * CHUNK_S, v)
+            done0 = sum(1 for r in results if r)
+            if done0:
+                print(f"ASR checkpoint: {done0}/{n} chunks already "
+                      f"done — skipping those", flush=True)
+    ckpt_lock = threading.Lock()
+
+    def save_ckpt():
+        if ckpt_rel is None:
+            return
+        with ckpt_lock:
+            _ckpt_upload(ckpt_rel, "asr-progress.json",
+                         {"src_url": SRC_URL, "duration": duration,
+                          "chunk_s": CHUNK_S,
+                          "chunks": {str(i): results[i][1]
+                                     for i in range(n)
+                                     if results[i]}})
+
+    limiter = _AdaptiveLimiter(4)
 
     def one(i):
         a = i * CHUNK_S
@@ -878,28 +1092,21 @@ def transcribe(wav, duration, cb):
              "-ac", "1", "-c:a", "libopus", "-b:a", "64k",
              str(part_wav)],
             check=True)
-        data = None
-        for attempt in range(3):
-            try:
-                data = groq_transcribe(part_wav)
-                break
-            except Exception:
-                if attempt == 2:
-                    raise
-                # slightly longer backoff than the sequential version:
-                # 8 parallel callers can trip Groq's per-minute limit
-                time.sleep(15 * (attempt + 1))
-        return i, a, data
+        return i, a, _groq_chunk_with_retries(part_wav, limiter, i)
 
-    results = [None] * n
-    done = 0
-    with ThreadPoolExecutor(max_workers=min(8, n)) as ex:
-        futs = [ex.submit(one, i) for i in range(n)]
-        for fut in as_completed(futs):
-            i, a, data = fut.result()
-            results[i] = (a, data)
-            done += 1
-            cb(done / n)
+    todo = [i for i in range(n) if results[i] is None]
+    done = n - len(todo)
+    if done:
+        cb(done / n)
+    if todo:
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+            futs = [ex.submit(one, i) for i in todo]
+            for fut in as_completed(futs):
+                i, a, data = fut.result()  # quota error propagates
+                results[i] = (a, data)
+                done += 1
+                save_ckpt()
+                cb(done / n)
     segs, words = [], []
     for a, data in results:
         for s in data.get("segments", []):
@@ -3056,7 +3263,16 @@ def main_draft():
             subprocess.run(cmd, check=True)
             data = transcribe(wav, duration,
                               lambda f: PROG.update(10 + 25 * f,
-                                                    "အသံ မှတ်သားနေတယ်"))
+                                                    "အသံ မှတ်သားနေတယ်"),
+                              ckpt_rel=ckpt_rel)
+        except GroqHTTPError as e:
+            # Status label must say quota vs rate, not a bare 429:
+            # daily/hourly = wait for reset; rate = rerun shortly.
+            stage = {"daily": "အသံ မှတ်သား — Groq နေ့စဉ် quota ကုန်ပြီ",
+                     "hourly": "အသံ မှတ်သား — Groq တစ်နာရီ quota ပြည့်ပြီ",
+                     "rate": "အသံ မှတ်သား — Groq အရှိန် ကန့်သတ်ချက်",
+                     }.get(e.kind, "အသံ မှတ်သား (ASR)")
+            fail(stage, e)
         except Exception as e:
             fail("အသံ မှတ်သား (ASR)", e)
     PROG.update(35, "အသံ မှတ်သားပြီး")
