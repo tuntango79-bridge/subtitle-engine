@@ -794,7 +794,6 @@ def make_preview(video, out, duration=None, start=0):
     """Editor preview chunk: same 9:16 centre-crop as the final
     render, 480x854, crf 28, 800 kbps cap, aac 64k audio when the
     source has any. start/duration select the chunk window."""
-    cfg = normalize_cfg(cfg)
     sw, sh, _ = ffprobe(video)
     sar = probe_sar(video)
     nw = max(2, int(sw * sar) // 2 * 2)
@@ -2319,6 +2318,22 @@ def upload_asset(release, path, ctype):
     return r.json()["browser_download_url"]
 
 
+def _upload_reuse(release, path, ctype):
+    """Upload unless an asset with same name+size already exists
+    (resume after late failure: source.mp4 can be ~500MB-1.2GB,
+    re-uploading it on every rerun is pure waste)."""
+    try:
+        size = pathlib.Path(path).stat().st_size
+        for a in list_assets(release):
+            if a["name"] == pathlib.Path(path).name and a.get("size") == size:
+                print(f"upload reuse: {a['name']} already on release",
+                      flush=True)
+                return a["browser_download_url"]
+    except Exception as e:
+        print("upload reuse check skipped:", e, flush=True)
+    return upload_asset(release, path, ctype)
+
+
 def gh_put_job_json(job_path):
     """Commit job.json into the repo at jobs/<JOB_ID>.json so the
     Mini App can fetch it from raw.githubusercontent.com — release
@@ -2979,6 +2994,28 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
         return None
     try:
         rel = gh_release(JOB_ID)
+        # Resume: a previous attempt may have finished alignment and
+        # died later (preview crash 2026-12-15 job 8f912a1962).
+        # If align_input matches these segs and every chunk result
+        # is on the release, reuse — never redo 25min of alignment.
+        prev_inp = _ckpt_download(rel, "align_input.json")
+        if prev_inp and prev_inp.get("segs") == [
+                {"start": x["start"], "end": x["end"], "en": x["en"]}
+                for x in segs]:
+            pnch = int(prev_inp.get("nch") or nch)
+            assets = {a["name"]: a for a in list_assets(rel)}
+            if all(f"align_words_{i}.json" in assets
+                   for i in range(pnch)):
+                print(f"align matrix: reusing {pnch} checkpointed "
+                      f"chunks", flush=True)
+                def _dlr(i):
+                    dest = WORK / f"align_words_{i}.json"
+                    download_asset(assets[f"align_words_{i}.json"],
+                                   dest)
+                    return i, json.loads(
+                        dest.read_text(encoding="utf-8"))
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    return dict(ex.map(_dlr, range(pnch)))
         # clear stale results from an earlier attempt
         for a in list_assets(rel):
             if (a["name"].startswith("align_words_")
@@ -3036,6 +3073,8 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
             return None
         want = {f"align_words_{i}.json" for i in range(nch)}
         deadline = time.time() + timeout_s
+        started = time.time()
+        redispatched = False
         found = {}
         while time.time() < deadline:
             time.sleep(5)
@@ -3045,6 +3084,22 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
                         "စကားလုံး အချိန် ညှိနေတယ်")
             print(f"align matrix: {len(got)}/{nch} chunks",
                   flush=True)
+            # Straggler mitigation: most chunks land in ~6min, a
+            # few runners crawl (18/24 at 6min, last 6 took 19min
+            # on 2026-12-15). One re-dispatch races fresh runners
+            # against the slow ones; same asset names, first
+            # upload wins, results identical either way.
+            if (not redispatched and time.time() - started > 480
+                    and nch // 2 <= len(got) < nch):
+                redispatched = True
+                print("align matrix: stragglers, re-dispatching",
+                      flush=True)
+                requests.post(
+                    f"https://api.github.com/repos/{GH_REPO}/actions/"
+                    "workflows/scicom-matrix.yml/dispatches",
+                    headers=_gh_hdr(),
+                    json={"ref": "main",
+                          "inputs": {"job_id": JOB_ID}}, timeout=60)
             if got == want:
                 def _dl(i):
                     dest = WORK / f"align_words_{i}.json"
@@ -3177,6 +3232,10 @@ def align_segs_scicom(video, segs, matrix_results=None):
         return segs
 
 
+class _AlignedResume(Exception):
+    pass
+
+
 def main_draft():
     if not SRC_URL or not CHAT_ID:
         print("SRC_URL and CHAT_ID are required", flush=True)
@@ -3194,7 +3253,16 @@ def main_draft():
             if (cand and cand.get("src_url") == SRC_URL
                     and cand.get("cues")):
                 ckpt = cand
-    resumed = ckpt is not None
+    aligned_ckpt = None
+    if ckpt_rel is not None:
+        cand = _ckpt_download(ckpt_rel, "aligned-segs.json")
+        if (cand and cand.get("src_url") == SRC_URL
+                and cand.get("segs")):
+            aligned_ckpt = cand["segs"]
+            print(f"checkpoint found: {len(aligned_ckpt)} aligned "
+                  f"segs — ASR/translation/align skipped",
+                  flush=True)
+    resumed = ckpt is not None or aligned_ckpt is not None
     if resumed:
         print(f"checkpoint found: resuming with {len(ckpt['cues'])} "
               f"cues — ASR/OCR skipped", flush=True)
@@ -3236,12 +3304,12 @@ def main_draft():
             rel = gh_release(title)
             upload_box["rel"] = rel
             with ThreadPoolExecutor(max_workers=8) as ex:
-                src_fut = ex.submit(upload_asset, rel, video,
+                src_fut = ex.submit(_upload_reuse, rel, video,
                                     "video/mp4")
                 preview_thread.join()
                 if "error" in preview_box:
                     raise preview_box["error"]
-                pv_futs = [ex.submit(upload_asset, rel, pv,
+                pv_futs = [ex.submit(_upload_reuse, rel, pv,
                                      "video/mp4")
                            for pv in preview_box["paths"]]
                 src_fut.result()
@@ -3288,7 +3356,13 @@ def main_draft():
         system_text += ("\nGlossary — always keep these names/places "
                         "in English letters: " + str(cfg["glossary"]))
     PROG.update(50, "ဘာသာပြန်နေတယ်")
+    align_thread = None
+    align_box = {}
+    segs = None
     try:
+        if aligned_ckpt is not None:
+            segs = aligned_ckpt
+            raise _AlignedResume()
         if resumed:
             cues = ckpt["cues"]
             print(f"checkpoint resume: {len(cues)} cues", flush=True)
@@ -3330,15 +3404,25 @@ def main_draft():
                                    system_text, ckpt_rel)
         segs = [{"start": c["start"], "end": c["end"], "en": c["text"],
                  "my": clean_my(m)} for c, m in zip(cues, mys)]
+    except _AlignedResume:
+        pass
     except Exception as e:
         fail("ဘာသာပြန်", e)
     PROG.update(70, "ဘာသာပြန်ပြီး")
-    align_thread.join()
-    segs = align_segs_scicom(video, segs,
-                             matrix_results=align_box.get("results"))
-    # Split long/merged cues on EVERY draft, aligned or not
-    # (idempotent after alignment: already <=7 MY words).
-    segs = _clean_segs(_split_long_segs(segs))
+    if aligned_ckpt is None:
+        if align_thread is not None:
+            align_thread.join()
+        segs = align_segs_scicom(video, segs,
+                                 matrix_results=align_box.get("results"))
+        # Split long/merged cues on EVERY draft, aligned or not
+        # (idempotent after alignment: already <=7 MY words).
+        segs = _clean_segs(_split_long_segs(segs))
+        # Checkpoint final segs BEFORE preview/upload: a late
+        # failure (preview crash) must resume here, not redo
+        # ASR+translation+alignment.
+        if ckpt_rel is not None:
+            _ckpt_upload(ckpt_rel, "aligned-segs.json",
+                         {"src_url": SRC_URL, "segs": segs})
     job_path = WORK / "job.json"
     job_path.write_text(json.dumps(
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
@@ -3361,9 +3445,9 @@ def main_draft():
             # background upload failed: redo serially here
             rel = gh_release(title)
             with ThreadPoolExecutor(max_workers=8) as ex:
-                src_fut = ex.submit(upload_asset, rel, video,
+                src_fut = ex.submit(_upload_reuse, rel, video,
                                     "video/mp4")
-                pv_futs = [ex.submit(upload_asset, rel, pv,
+                pv_futs = [ex.submit(_upload_reuse, rel, pv,
                                      "video/mp4") for pv in previews]
                 src_fut.result()
                 preview_urls = [f.result() for f in pv_futs]
