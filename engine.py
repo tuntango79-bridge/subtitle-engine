@@ -25,7 +25,7 @@ source from release job-<JOB_ID>, render the final video with the
 edited values, upload output.mp4 + subtitles.srt to the same release,
 status page upserted to stage "done".
 """
-import base64, codecs, difflib, glob, hashlib, html, json, os, random
+import base64, codecs, difflib, glob, hashlib, html, json, math, os, random
 import re, subprocess, zipfile
 import sys, threading, time, urllib.parse, uuid
 from collections import Counter, defaultdict
@@ -2146,29 +2146,6 @@ def render_logo_png(cfg, W, H, path):
     return path
 
 
-def _blur_enable_expr(intervals, span, gap=0.3):
-    """Auto-blur: ffmpeg enable expression covering ONLY the given
-    cue intervals (relative to window/part start), clamped to
-    [0, span], merged across gaps <= gap seconds so the expression
-    stays short. Returns None when no cue falls in the window —
-    caller then adds NO blur at all (blur exists only to cover
-    hardcoded subtitles while our subtitle is on screen)."""
-    ivs = []
-    for s, e in intervals:
-        a, b = max(0.0, float(s)), min(float(span), float(e))
-        if b > a:
-            ivs.append((a, b))
-    if not ivs:
-        return None
-    ivs.sort()
-    merged = [list(ivs[0])]
-    for a, b in ivs[1:]:
-        if a - merged[-1][1] <= gap:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-    return "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in merged)
-
 
 def _render_plan(video, cfg):
     """Geometry/encode plan for render() and the matrix render.
@@ -2273,16 +2250,13 @@ def render(video, segs, cfg, duration, cb):
               f"crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,"
               "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
         base = "[v0]"
-        # Auto-blur: band only while a subtitle cue is on screen in
-        # this window; no cues -> no blur chain at all.
-        blur_expr = _blur_enable_expr(
-            [(s, e) for _, s, e in win_pngs], w1 - w0) if blur else None
-        if blur_expr:
+        # Blur ON = band present the whole film, start to end
+        # (every window, cue or no cue). OFF = no blur chain.
+        if blur:
             fc.append(f"{base}split[ba][bb]")
             fc.append(f"[bb]crop={bw}:{bh}:{bx}:{by},"
                       f"boxblur={plan['blur_r']}:2[blur]")
-            fc.append(f"[ba][blur]overlay={bx}:{by}:"
-                      f"enable='{blur_expr}'[vb]")
+            fc.append(f"[ba][blur]overlay={bx}:{by}[vb]")
             base = "[vb]"
         for j, (p, s, e) in enumerate(win_pngs):
             out = f"[s{j}]"
@@ -3036,14 +3010,58 @@ def _align_chunk(task):
                     "end": w["end"] + t0 + 0.19} for w in out]
 
 
-def _align_matrix(video, segs, nch=24, timeout_s=1500):
-    """Align via 12 parallel GitHub runners (scicom-matrix.yml).
+def _align_nch(segs):
+    """Matrix chunk count by film span: ~150s of audio per chunk,
+    clamped 16..32. 90min -> 32 chunks (~170s each; was 24x227s,
+    where dense/straggler chunks held the whole draft hostage),
+    35min -> 16, 2.5h -> 32 (~280s). More chunks than that just
+    queue behind the account's concurrent-job limit and repeat
+    per-runner setup (pip torch + model cache restore)."""
+    if not segs:
+        return 16
+    span = max(0.0, segs[-1]["end"] - segs[0]["start"])
+    return max(16, min(32, math.ceil(span / 150.0),
+                        math.ceil(len(segs) / 30.0) or 16))
+
+
+def _straggler_due(elapsed, got, nch, redispatched):
+    """Re-dispatch ONLY missing chunks, early: first race at 4min
+    once half landed (or 6min regardless), second race 4min later.
+    Fresh runners usually beat a crawling one; identical results,
+    first upload wins. Was: one whole-matrix re-dispatch at 8min,
+    which also re-ran finished chunks and ate concurrency slots."""
+    if got >= nch:
+        return False
+    if redispatched == 0:
+        return elapsed > 360 or (elapsed > 240 and got * 2 >= nch)
+    if redispatched == 1:
+        return elapsed > 600
+    return False
+
+
+def _align_dispatch(chunks):
+    r = requests.post(
+        f"https://api.github.com/repos/{GH_REPO}/actions/"
+        "workflows/scicom-matrix.yml/dispatches",
+        headers=_gh_hdr(),
+        json={"ref": "main",
+              "inputs": {"job_id": JOB_ID,
+                         "chunks": json.dumps(list(chunks))}},
+        timeout=60)
+    print(f"align matrix dispatch {list(chunks)}: {r.status_code}",
+          flush=True)
+    return r.status_code in (200, 204)
+
+
+def _align_matrix(video, segs, nch=None, timeout_s=1200):
+    """Align via parallel GitHub runners (scicom-matrix.yml).
 
     In-runner alignment is too slow for every video (first 4 of 12
     chunks took ~45 min on 2026-12-13). Each matrix runner aligns one
     chunk with all 4 vCPUs. Returns {chunk: words} or None on any
     failure — caller falls back to in-runner alignment.
     """
+    nch = nch or _align_nch(segs)
     if not (GH_TOKEN and GH_REPO and JOB_ID):
         return None
     if os.environ.get("SKIP_ALIGN_MATRIX"):
@@ -3072,10 +3090,12 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
                         dest.read_text(encoding="utf-8"))
                 with ThreadPoolExecutor(max_workers=8) as ex:
                     return dict(ex.map(_dlr, range(pnch)))
-        # clear stale results from an earlier attempt
-        for a in list_assets(rel):
-            if (a["name"].startswith("align_words_")
-                    or a["name"] == "align_audio.ogg"):
+        # clear stale results from an earlier attempt (keep a
+        # pre-uploaded align_audio.ogg — same job = same film, and
+        # re-encoding/re-uploading it here serially delays dispatch)
+        existing = {a["name"]: a for a in list_assets(rel)}
+        for a in existing.values():
+            if a["name"].startswith("align_words_"):
                 delete_asset(a["id"])
         # Alignment only needs the voice: upload 32k mono opus
         # (~8.5 MB for 35 min, ~36 MB for 2.5 h) instead of the full
@@ -3083,21 +3103,33 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
         # matrix runners then had to download. Fall back to the full
         # source if the audio encode/upload fails for any reason.
         media_name = None
-        try:
-            audio_path = WORK / "align_audio.ogg"
-            subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
-                 "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus",
-                 "-b:a", "32k", "-compression_level", "5",
-                 str(audio_path)], check=True)
-            upload_asset(rel, audio_path, "audio/ogg")
+        # Pre-encoded in background during ASR (see main_draft):
+        # 32kbps opus ~= 4000 bytes/sec of span; sanity-check size
+        # so a truncated/stale asset never poisons alignment.
+        span = max(0.0, segs[-1]["end"] - segs[0]["start"]) if segs else 0
+        pre = existing.get("align_audio.ogg")
+        if pre and span and 0.5 * 4000 * span < pre.get("size", 0) \
+                < 1.6 * 4000 * span:
             media_name = "align_audio.ogg"
-            print(f"align matrix: audio uploaded "
-                  f"({audio_path.stat().st_size // 1024} KB)",
+            print("align matrix: reusing pre-uploaded audio",
                   flush=True)
-        except Exception as e:
-            print("align audio failed, falling back to source.mp4:",
-                  e, flush=True)
+        if not media_name:
+            try:
+                audio_path = WORK / "align_audio.ogg"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i",
+                     str(video), "-vn", "-ac", "1", "-ar", "16000",
+                     "-c:a", "libopus", "-b:a", "32k",
+                     "-compression_level", "5", str(audio_path)],
+                    check=True)
+                upload_asset(rel, audio_path, "audio/ogg")
+                media_name = "align_audio.ogg"
+                print(f"align matrix: audio uploaded "
+                      f"({audio_path.stat().st_size // 1024} KB)",
+                      flush=True)
+            except Exception as e:
+                print("align audio failed, falling back to "
+                      "source.mp4:", e, flush=True)
         if media_name is None:
             src = pathlib.Path(video)
             if src.name != "source.mp4":
@@ -3118,19 +3150,12 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
                        "en": s["en"]} for s in segs]},
             ensure_ascii=False), encoding="utf-8")
         upload_asset(rel, inp, "application/json")
-        r = requests.post(
-            f"https://api.github.com/repos/{GH_REPO}/actions/"
-            "workflows/scicom-matrix.yml/dispatches",
-            headers=_gh_hdr(),
-            json={"ref": "main", "inputs": {"job_id": JOB_ID}},
-            timeout=60)
-        print("align matrix dispatch:", r.status_code, flush=True)
-        if r.status_code not in (200, 204):
+        if not _align_dispatch(range(nch)):
             return None
         want = {f"align_words_{i}.json" for i in range(nch)}
         deadline = time.time() + timeout_s
         started = time.time()
-        redispatched = False
+        redispatched = 0
         found = {}
         while time.time() < deadline:
             time.sleep(5)
@@ -3138,24 +3163,17 @@ def _align_matrix(video, segs, nch=24, timeout_s=1500):
             got = want & set(assets)
             PROG.update(71 + 8 * len(got) / nch,
                         "စကားလုံး အချိန် ညှိနေတယ်")
-            print(f"align matrix: {len(got)}/{nch} chunks",
-                  flush=True)
-            # Straggler mitigation: most chunks land in ~6min, a
-            # few runners crawl (18/24 at 6min, last 6 took 19min
-            # on 2026-12-15). One re-dispatch races fresh runners
-            # against the slow ones; same asset names, first
-            # upload wins, results identical either way.
-            if (not redispatched and time.time() - started > 480
-                    and nch // 2 <= len(got) < nch):
-                redispatched = True
-                print("align matrix: stragglers, re-dispatching",
+            elapsed = time.time() - started
+            print(f"align matrix: {len(got)}/{nch} chunks "
+                  f"({elapsed:.0f}s)", flush=True)
+            if _straggler_due(elapsed, len(got), nch, redispatched):
+                missing = [i for i in range(nch)
+                           if f"align_words_{i}.json" not in got]
+                redispatched += 1
+                print(f"align matrix: stragglers {missing}, "
+                      f"racing fresh runners (#{redispatched})",
                       flush=True)
-                requests.post(
-                    f"https://api.github.com/repos/{GH_REPO}/actions/"
-                    "workflows/scicom-matrix.yml/dispatches",
-                    headers=_gh_hdr(),
-                    json={"ref": "main",
-                          "inputs": {"job_id": JOB_ID}}, timeout=60)
+                _align_dispatch(missing)
             if got == want:
                 def _dl(i):
                     dest = WORK / f"align_words_{i}.json"
@@ -3379,6 +3397,27 @@ def main_draft():
             upload_box["error"] = e
     upload_thread = threading.Thread(target=_upload_bg, daemon=True)
     upload_thread.start()
+    # Pre-encode+upload align audio during ASR: _align_matrix used
+    # to do this serially before dispatch (~30-60s for 1.5h film).
+    # Best-effort — matrix path re-checks size and falls back.
+    def _align_audio_bg():
+        try:
+            if aligned_ckpt is not None or ckpt_rel is None:
+                return
+            if os.environ.get("SKIP_ALIGN"):
+                return
+            audio_path = WORK / "align_audio.ogg"
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i",
+                 str(video), "-vn", "-ac", "1", "-ar", "16000",
+                 "-c:a", "libopus", "-b:a", "32k",
+                 "-compression_level", "5", str(audio_path)],
+                check=True)
+            _upload_reuse(ckpt_rel, audio_path, "audio/ogg")
+            print("align audio pre-uploaded", flush=True)
+        except Exception as e:
+            print("align audio pre-upload skipped:", e, flush=True)
+    threading.Thread(target=_align_audio_bg, daemon=True).start()
     data = None
     if not resumed:
         wav = WORK / "audio.wav"

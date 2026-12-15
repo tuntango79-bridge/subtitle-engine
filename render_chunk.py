@@ -25,30 +25,6 @@ import json, os, pathlib, subprocess, sys, urllib.request, zipfile
 
 
 
-def _blur_enable_expr(intervals, span, gap=0.3):
-    """Auto-blur (duplicate of engine._blur_enable_expr — keep in
-    sync): ffmpeg enable expression covering ONLY the given
-    cue intervals (relative to window/part start), clamped to
-    [0, span], merged across gaps <= gap seconds so the expression
-    stays short. Returns None when no cue falls in the window —
-    caller then adds NO blur at all (blur exists only to cover
-    hardcoded subtitles while our subtitle is on screen)."""
-    ivs = []
-    for s, e in intervals:
-        a, b = max(0.0, float(s)), min(float(span), float(e))
-        if b > a:
-            ivs.append((a, b))
-    if not ivs:
-        return None
-    ivs.sort()
-    merged = [list(ivs[0])]
-    for a, b in ivs[1:]:
-        if a - merged[-1][1] <= gap:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-    return "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in merged)
-
 
 def build_cmd(man, source, png_dir, out):
     """ffmpeg command for one part. `source` is a URL (streamed) or a
@@ -72,18 +48,14 @@ def build_cmd(man, source, png_dir, out):
           f"scale={W}:{H}:flags=lanczos,"
           "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
     base = "[v0]"
-    # Auto-blur: band only while a subtitle cue is on screen in
-    # this part; no cues -> no blur chain at all.
-    blur_expr = _blur_enable_expr(
-        [(c["start"], c["end"]) for c in man["cues"]],
-        w1 - w0) if plan["blur"] else None
-    if blur_expr:
+    # Blur ON = band present the whole film, start to end
+    # (every part, cue or no cue). OFF = no blur chain.
+    if plan["blur"]:
         fc.append(f"{base}split[ba][bb]")
         br = plan.get("blur_r") or max(1, min(20, plan["bh"] // 4 - 1))
         fc.append(f"[bb]crop={plan['bw']}:{plan['bh']}:"
                   f"{plan['bx']}:{plan['by']},boxblur={br}:2[blur]")
-        fc.append(f"[ba][blur]overlay={plan['bx']}:{plan['by']}:"
-                  f"enable='{blur_expr}'[vb]")
+        fc.append(f"[ba][blur]overlay={plan['bx']}:{plan['by']}[vb]")
         base = "[vb]"
     band_cy = plan["band_cy"]
     for j, c in enumerate(man["cues"]):
