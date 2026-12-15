@@ -579,6 +579,17 @@ def _b64d(data):
     return base64.b64decode(data)
 
 
+BROWSER_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;"
+              "q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none", "Sec-Fetch-User": "?1",
+}
+
+
 def voe_source(page_url):
     """Proven VOE extractor: mirror page's application/json blob ->
     ROT13 -> delimiter swap -> strip '_' -> b64 -> -3/byte -> reverse
@@ -586,8 +597,12 @@ def voe_source(page_url):
     page = ""
     m = None
     url = page_url
+    sess = requests.Session()  # keep VOE cookies across mirror hops
     for _hop in range(4):
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+        r = sess.get(url, headers=BROWSER_HEADERS, timeout=60)
+        if r.status_code == 403:  # retry once, browser-like + referer
+            r = sess.get(url, headers={**BROWSER_HEADERS,
+                         "Referer": page_url}, timeout=60)
         r.raise_for_status()
         page = r.text
         m = re.search(r'<script type="application/json">(.*?)</script>',
@@ -626,8 +641,14 @@ def voe_source(page_url):
     return data["source"], title
 
 
-def _get_text(url):
-    r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+def _get_text(url, referer=""):
+    hdr = dict(BROWSER_HEADERS)
+    if referer:
+        hdr["Referer"] = referer
+    r = requests.get(url, headers=hdr, timeout=60)
+    if r.status_code == 403 and not referer:
+        r = requests.get(url, headers={**hdr, "Referer": url},
+                         timeout=60)
     r.raise_for_status()
     return r.text
 
@@ -668,7 +689,8 @@ def download_hls(master_url, work):
     def fetch(pair):
         i, u = pair
         p = seg_dir / f"s{i:05d}.part"
-        with requests.get(u, headers={"User-Agent": UA}, stream=True,
+        with requests.get(u, headers={**BROWSER_HEADERS,
+                          "Referer": master_url}, stream=True,
                           timeout=300) as r:
             r.raise_for_status()
             with open(p, "wb") as f:
@@ -743,6 +765,40 @@ def resolve_and_download(src_url, work):
     if src_url.split("?")[0].lower().endswith(".m3u8"):
         return download_hls(src_url, work), title_from_url(src_url)
     return download_direct(src_url, work), title_from_url(src_url)
+
+
+def _release_source(rel, work):
+    """Prefer source.mp4 already on the job release over re-fetching
+    src_url: VOE links 403/expire on reruns, but a previous run
+    already uploaded the exact source (job 8f912a1962 rerun died on
+    VOE 403 with 498MB source.mp4 sitting on its release).
+    Returns (path, title) or None when no sane asset / download or
+    probe fails — caller then falls back to src_url."""
+    if rel is None:
+        return None
+    try:
+        asset = next((a for a in list_assets(rel)
+                      if a["name"] == "source.mp4"
+                      and (a.get("size") or 0) >= 1_000_000), None)
+        if asset is None:
+            return None
+        dest = work / "source.mp4"
+        print(f"release source found ({asset['size'] / 1e6:.0f}MB) "
+              "— using it, skipping src_url", flush=True)
+        download_asset(asset, dest)
+        if dest.stat().st_size != asset["size"]:
+            print("release source size mismatch, falling back",
+                  flush=True)
+            return None
+        ffprobe(dest)  # corrupt/truncated asset must not poison run
+        title = (rel.get("name") or "").strip()
+        if not title or title == JOB_ID:
+            title = title_from_url(SRC_URL)
+        return dest, title
+    except Exception as e:
+        print("release source unusable, falling back to src_url:",
+              e, flush=True)
+        return None
 
 
 # ---------------------------------------------------------------- media
@@ -3263,18 +3319,22 @@ def main_draft():
                   f"segs — ASR/translation/align skipped",
                   flush=True)
     resumed = ckpt is not None or aligned_ckpt is not None
-    if resumed:
+    if resumed and ckpt is not None:
         print(f"checkpoint found: resuming with {len(ckpt['cues'])} "
               f"cues — ASR/OCR skipped", flush=True)
-    try:
-        video, title = resolve_and_download(SRC_URL, WORK)
-    except Exception as e:
-        fail("ဒေါင်းလုပ်", e)
+    got = _release_source(ckpt_rel, WORK)
+    if got is not None:
+        video, title = got
+    else:
+        try:
+            video, title = resolve_and_download(SRC_URL, WORK)
+        except Exception as e:
+            fail("ဒေါင်းလုပ်", e)
     PROG.update(5, "ဒေါင်းလုပ် ပြီးပြီ")
     _, _, full_dur = ffprobe(video)
     duration = 60.0 if cfg.get("sample") else full_dur
     duration = min(duration, full_dur)
-    if resumed and ckpt.get("duration"):
+    if ckpt is not None and ckpt.get("duration"):
         duration = min(float(ckpt["duration"]), full_dur)
     # Preview encode is CPU work; ASR/translation/alignment are
     # network/remote work. Run previews in a background thread from
