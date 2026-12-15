@@ -63,6 +63,8 @@ jobs:
         with:
           path: ~/.cache/huggingface
           key: scicom-v1
+          restore-keys: |
+            scicom-
       - name: Run subtitle engine
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
