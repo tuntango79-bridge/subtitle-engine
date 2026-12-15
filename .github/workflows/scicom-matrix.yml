@@ -14,11 +14,11 @@ permissions:
 jobs:
   align:
     runs-on: ubuntu-latest
-    # A chunk is ~110-225s of audio; setup+align should finish in
-    # ~5min. 12min cap kills a crawling runner and frees its
+    # A chunk is ~75-150s of audio; setup+align should finish in
+    # ~4min. 10min cap kills a crawling runner and frees its
     # concurrency slot (engine races fresh runners for missing
-    # chunks at 3/5, 8 and 11min).
-    timeout-minutes: 12
+    # chunks at 2.5/4.5, 7, 9 and 11min).
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -44,7 +44,7 @@ jobs:
             scicom-
       # Fetch align input+media in background while pip installs:
       # both are pure network, install is CPU/disk — serialising
-      # them added ~30-60s to every one of up to 40 runners.
+      # them added ~30-60s to every one of up to 60 runners.
       - name: install + fetch
         run: |
           (
@@ -61,7 +61,7 @@ jobs:
       - name: align chunk
         env:
           # Cache hit = model already local; offline skips HF hub
-          # freshness checks on every one of up to 40 runners.
+          # freshness checks on every one of up to 60 runners.
           HF_HUB_OFFLINE: ${{ steps.hfcache.outputs.cache-hit == 'true' && '1' || '0' }}
           TRANSFORMERS_OFFLINE: ${{ steps.hfcache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: python scicom_chunk.py ${{ matrix.chunk }}
