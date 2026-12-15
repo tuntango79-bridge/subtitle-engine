@@ -3011,31 +3011,37 @@ def _align_chunk(task):
 
 
 def _align_nch(segs):
-    """Matrix chunk count by film span: ~150s of audio per chunk,
-    clamped 16..32. 90min -> 32 chunks (~170s each; was 24x227s,
-    where dense/straggler chunks held the whole draft hostage),
-    35min -> 16, 2.5h -> 32 (~280s). More chunks than that just
-    queue behind the account's concurrent-job limit and repeat
-    per-runner setup (pip torch + model cache restore)."""
+    """Matrix chunk count by film span: ~110s of audio per chunk,
+    clamped 20..40. 63min -> 35, 90min -> 40 (~135s each),
+    35min -> 20, 2.5h -> 40 (~225s). Chunks past the account's
+    ~20 concurrent-job cap queue and start as slots free, which
+    smooths the straggler tail: a slow runner now holds ~110s of
+    audio hostage, not ~170-280s (63min film took 36min draft
+    2026-12-15 with 26 chunks). Same model/text/offset per chunk,
+    so word times are unchanged in method; only boundaries move.
+    Cap 40: beyond that per-runner setup (pip torch + model cache
+    restore + model load) repeats more than the tail it saves."""
     if not segs:
-        return 16
+        return 20
     span = max(0.0, segs[-1]["end"] - segs[0]["start"])
-    return max(16, min(32, math.ceil(span / 150.0),
-                        math.ceil(len(segs) / 30.0) or 16))
+    return max(20, min(40, math.ceil(span / 110.0),
+                        math.ceil(len(segs) / 22.0) or 20))
 
 
 def _straggler_due(elapsed, got, nch, redispatched):
-    """Re-dispatch ONLY missing chunks, early: first race at 4min
-    once half landed (or 6min regardless), second race 4min later.
+    """Re-dispatch ONLY missing chunks, early: first race at 3min
+    once half landed (or 5min regardless), then 8min, then 11min.
     Fresh runners usually beat a crawling one; identical results,
-    first upload wins. Was: one whole-matrix re-dispatch at 8min,
-    which also re-ran finished chunks and ate concurrency slots."""
+    first upload wins. Extra races only fire while chunks are
+    still missing, so a healthy run dispatches nothing extra."""
     if got >= nch:
         return False
     if redispatched == 0:
-        return elapsed > 360 or (elapsed > 240 and got * 2 >= nch)
+        return elapsed > 300 or (elapsed > 180 and got * 2 >= nch)
     if redispatched == 1:
-        return elapsed > 600
+        return elapsed > 480
+    if redispatched == 2:
+        return elapsed > 660
     return False
 
 
@@ -3113,6 +3119,24 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
             media_name = "align_audio.ogg"
             print("align matrix: reusing pre-uploaded audio",
                   flush=True)
+        if not media_name and span:
+            # Background pre-upload may still be in flight; give it
+            # up to 45s before paying a duplicate serial encode+
+            # upload here (which also delays dispatch). If the bg
+            # attempt failed, this costs 45s worst case.
+            for _ in range(9):
+                time.sleep(5)
+                try:
+                    pre = {a["name"]: a for a in list_assets(rel)} \
+                        .get("align_audio.ogg")
+                except Exception:
+                    break
+                if pre and 0.5 * 4000 * span < pre.get("size", 0) \
+                        < 1.6 * 4000 * span:
+                    media_name = "align_audio.ogg"
+                    print("align matrix: pre-uploaded audio landed",
+                          flush=True)
+                    break
         if not media_name:
             try:
                 audio_path = WORK / "align_audio.ogg"
@@ -3375,26 +3399,33 @@ def main_draft():
     # align instead of serially at the end (source alone can be
     # ~285MB for 35min, ~1.2GB for 2.5h).
     upload_box = {}
+    source_uploaded = threading.Event()
     def _upload_bg():
+        # Source first and signalled separately: export needs
+        # source.mp4 on the release, so draft-ready waits for it.
+        # Preview encode/upload (hundreds of MB total) no longer
+        # gates draft-ready — it fills in after, same URLs.
         try:
             if os.environ.get("SKIP_UPLOAD"):
+                source_uploaded.set()
                 return
             rel = gh_release(title)
             upload_box["rel"] = rel
+            upload_box["source_url"] = _upload_reuse(
+                rel, video, "video/mp4")
+            source_uploaded.set()
+            preview_thread.join()
+            if "error" in preview_box:
+                raise preview_box["error"]
             with ThreadPoolExecutor(max_workers=8) as ex:
-                src_fut = ex.submit(_upload_reuse, rel, video,
-                                    "video/mp4")
-                preview_thread.join()
-                if "error" in preview_box:
-                    raise preview_box["error"]
                 pv_futs = [ex.submit(_upload_reuse, rel, pv,
                                      "video/mp4")
                            for pv in preview_box["paths"]]
-                src_fut.result()
                 upload_box["preview_urls"] = [f.result()
                                               for f in pv_futs]
         except Exception as e:
             upload_box["error"] = e
+            source_uploaded.set()
     upload_thread = threading.Thread(target=_upload_bg, daemon=True)
     upload_thread.start()
     # Pre-encode+upload align audio during ASR: _align_matrix used
@@ -3527,32 +3558,41 @@ def main_draft():
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
          "duration": duration, "sample": bool(cfg.get("sample")),
          "segs": segs}, ensure_ascii=False), encoding="utf-8")
-    PROG.update(80, "Preview ဖန်တီးနေတယ်")
-    preview_thread.join()
-    if "error" in preview_box:
-        fail("Preview ဖန်တီး", preview_box["error"])
-    previews = preview_box["paths"]
+    # Draft-ready no longer waits for preview encode/upload: that
+    # tail (encode leftovers + hundreds of MB of preview uploads)
+    # used to sit after alignment doing nothing for cue quality.
+    # Gate only on source.mp4 (export needs it on the release),
+    # publish with the deterministic preview URLs, tell the user,
+    # then let previews finish uploading in this same run and
+    # republish status/JobFix with the confirmed URLs. A preview
+    # chunk opened before its upload lands 404s briefly, then
+    # fills in; cues/export are unaffected.
     PROG.update(90, "တင်နေတယ်")
     if os.environ.get("SKIP_UPLOAD"):
+        preview_thread.join()
+        if "error" in preview_box:
+            fail("Preview ဖန်တီး", preview_box["error"])
         print(f"SKIP_UPLOAD: local draft at {WORK} "
-              f"(previews={previews}, job={job_path})", flush=True)
+              f"(previews={preview_box['paths']}, job={job_path})",
+              flush=True)
         print("DRAFT DONE local", flush=True)
         return
+    if "error" in preview_box:
+        fail("Preview ဖန်တီး", preview_box["error"])
+    n_previews = max(1, math.ceil(duration / PREVIEW_CHUNK_S))
+    preview_urls = [
+        f"https://github.com/{GH_REPO}/releases/download/"
+        f"job-{JOB_ID}/preview_{i}.mp4"
+        for i in range(n_previews)]
     try:
-        upload_thread.join()
-        if "error" in upload_box or "preview_urls" not in upload_box:
-            # background upload failed: redo serially here
+        source_uploaded.wait()
+        if "source_url" not in upload_box:
+            # background source upload failed: redo serially here
             rel = gh_release(title)
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                src_fut = ex.submit(_upload_reuse, rel, video,
-                                    "video/mp4")
-                pv_futs = [ex.submit(_upload_reuse, rel, pv,
-                                     "video/mp4") for pv in previews]
-                src_fut.result()
-                preview_urls = [f.result() for f in pv_futs]
-        else:
-            rel = upload_box["rel"]
-            preview_urls = upload_box["preview_urls"]
+            upload_box["rel"] = rel
+            upload_box["source_url"] = _upload_reuse(
+                rel, video, "video/mp4")
+        rel = upload_box["rel"]
         upload_asset(rel, job_path, "application/json")
         preview_url = preview_urls[0] if preview_urls else None
         gh_put_job_json(job_path)
@@ -3573,6 +3613,36 @@ def main_draft():
     else:
         tg("sendMessage", chat_id=CHAT_ID, text=done_text)
     print("DRAFT DONE", preview_url, flush=True)
+    # Fill-in: finish preview encode/upload, then republish with
+    # confirmed URLs. Failure here never un-readies the draft —
+    # cues, source and export already work; log it only.
+    try:
+        upload_thread.join()
+        if "preview_urls" in upload_box:
+            preview_urls = upload_box["preview_urls"]
+            publish_job_telegraph(job_path, preview_urls,
+                                  PREVIEW_CHUNK_S)
+            # Never overwrite a later stage (user may already be
+            # exporting/rendering by the time previews land).
+            cur = next((e for e in _telegraph_read(STATUS_PATH)
+                        if isinstance(e, dict)
+                        and str(e.get("id")) == str(JOB_ID)), {})
+            if cur.get("stage") in (None, "draft", "working"):
+                telegraph_upsert_status(
+                    {"stage": "draft", "pct": 100,
+                     "preview": (preview_urls[0]
+                                 if preview_urls else None),
+                     "previews": preview_urls,
+                     "preview_chunk_s": PREVIEW_CHUNK_S,
+                     "duration": duration, "chat_id": CHAT_ID})
+            print("previews uploaded:", len(preview_urls),
+                  flush=True)
+        elif "error" in upload_box:
+            print("preview fill-in failed (draft stays ready):",
+                  upload_box["error"], flush=True)
+    except Exception as e:
+        print("preview fill-in failed (draft stays ready):", e,
+              flush=True)
 
 
 def prepare_cover(entry, out_video, duration):
