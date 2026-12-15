@@ -3011,36 +3011,43 @@ def _align_chunk(task):
 
 
 def _align_nch(segs):
-    """Matrix chunk count by film span: ~110s of audio per chunk,
-    clamped 20..40. 63min -> 35, 90min -> 40 (~135s each),
-    35min -> 20, 2.5h -> 40 (~225s). Chunks past the account's
-    ~20 concurrent-job cap queue and start as slots free, which
-    smooths the straggler tail: a slow runner now holds ~110s of
-    audio hostage, not ~170-280s (63min film took 36min draft
-    2026-12-15 with 26 chunks). Same model/text/offset per chunk,
-    so word times are unchanged in method; only boundaries move.
-    Cap 40: beyond that per-runner setup (pip torch + model cache
-    restore + model load) repeats more than the tail it saves."""
+    """Matrix chunk count by film span: ~75s of audio per chunk,
+    clamped 24..60. 44min -> 36, 63min -> 51, 90min -> 60 cap
+    (~91s each), 35min -> 29, 2.5h -> 60 (~150s). Step 2
+    (2026-12-15): 44min film drafted in 12.5min at ~110s/chunk
+    clamp 20..40; target 90min draft in 15min needs the align
+    tail cut further. Chunks past the account's ~20 concurrent-
+    job cap queue and start as slots free, smoothing the tail:
+    a slow runner holds ~75-91s of audio hostage, not ~135s+.
+    Same model/text/offset per chunk, so word times are
+    unchanged in method; only boundaries move. Cap 60: beyond
+    that per-runner setup (pip torch + model cache restore +
+    model load) repeats more than the tail it saves."""
     if not segs:
-        return 20
+        return 24
     span = max(0.0, segs[-1]["end"] - segs[0]["start"])
-    return max(20, min(40, math.ceil(span / 110.0),
-                        math.ceil(len(segs) / 22.0) or 20))
+    return max(24, min(60, math.ceil(span / 75.0),
+                        math.ceil(len(segs) / 15.0) or 24))
 
 
 def _straggler_due(elapsed, got, nch, redispatched):
-    """Re-dispatch ONLY missing chunks, early: first race at 3min
-    once half landed (or 5min regardless), then 8min, then 11min.
-    Fresh runners usually beat a crawling one; identical results,
-    first upload wins. Extra races only fire while chunks are
-    still missing, so a healthy run dispatches nothing extra."""
+    """Re-dispatch ONLY missing chunks, early: first race at
+    2.5min once 60% landed (or 4.5min regardless), then 7min,
+    9min, 11min. Fresh runners usually beat a crawling one;
+    identical results, first upload wins. Extra races only fire
+    while chunks are still missing, so a healthy run dispatches
+    nothing extra. 60% gate (not half): with up to 60 chunks
+    queued behind the ~20-job cap, racing merely-queued chunks
+    would waste slots duplicating work about to start."""
     if got >= nch:
         return False
     if redispatched == 0:
-        return elapsed > 300 or (elapsed > 180 and got * 2 >= nch)
+        return elapsed > 270 or (elapsed > 150 and got * 5 >= nch * 3)
     if redispatched == 1:
-        return elapsed > 480
+        return elapsed > 420
     if redispatched == 2:
+        return elapsed > 540
+    if redispatched == 3:
         return elapsed > 660
     return False
 
@@ -3094,7 +3101,7 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
                                    dest)
                     return i, json.loads(
                         dest.read_text(encoding="utf-8"))
-                with ThreadPoolExecutor(max_workers=8) as ex:
+                with ThreadPoolExecutor(max_workers=16) as ex:
                     return dict(ex.map(_dlr, range(pnch)))
         # clear stale results from an earlier attempt (keep a
         # pre-uploaded align_audio.ogg — same job = same film, and
@@ -3205,7 +3212,7 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
                                    dest)
                     return i, json.loads(
                         dest.read_text(encoding="utf-8"))
-                with ThreadPoolExecutor(max_workers=8) as ex:
+                with ThreadPoolExecutor(max_workers=16) as ex:
                     found = dict(ex.map(_dl, range(nch)))
                 return found
         print("align matrix timed out", flush=True)
