@@ -144,6 +144,7 @@ DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.1, "blur_y": 0.7475,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
                "logo_x": 0.72, "logo_y": 0.02, "logo_colour": "#ffffff",
                "logo_style": "pill", "logo_bg": True, "volume": 1.0,
+               "preview_minutes": 5,
                "glossary": "", "sample": False}
 
 
@@ -168,6 +169,11 @@ def normalize_cfg(cfg):
         cfg["blur_strength"] = min(100.0, max(0.0, float(cfg.get("blur_strength", 50))))
     except Exception:
         cfg["blur_strength"] = 50.0
+    try:
+        cfg["preview_minutes"] = min(30, max(0, int(round(
+            float(cfg.get("preview_minutes", 5))))))
+    except Exception:
+        cfg["preview_minutes"] = 5
     cfg["caption_bg"] = bool(cfg.get("caption_bg"))
     cfg["logo_enable"] = bool(cfg.get("logo_enable", True))
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(cfg.get("logo_colour") or "")):
@@ -3903,6 +3909,56 @@ def deliver_video_file(path, cover=None):
                            capture_output=True)
 
 
+
+def send_preview_clip(out, cfg):
+    """After export delivery: cut first preview_minutes (0=off) from
+    the finished output, 480x854 + thumbnail, sendVideo to chat.
+    Non-fatal: any failure is logged, export stays done."""
+    try:
+        mins = int(cfg.get("preview_minutes", 5) or 0)
+    except Exception:
+        mins = 5
+    if mins <= 0 or not (BOT_TOKEN and CHAT_ID):
+        return False
+    try:
+        secs = mins * 60
+        clip = WORK / "preview_clip.mp4"
+        thumb = WORK / "preview_thumb.jpg"
+        # keep under cloud Bot API 50MB for any chosen length
+        kbps = max(200, min(800, int(45000 * 8 / secs)))
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out),
+             "-t", str(secs),
+             "-vf", "scale=480:854:force_original_aspect_ratio=decrease,"
+                    "pad=480:854:(ow-iw)/2:(oh-ih)/2,setsar=1",
+             "-c:v", "libx264", "-preset", "superfast", "-crf", "28",
+             "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k",
+             "-c:a", "aac", "-b:a", "96k",
+             "-movflags", "+faststart", str(clip)],
+            check=True)
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error",
+             "-ss", str(min(10, secs // 2)), "-i", str(clip),
+             "-frames:v", "1", "-vf", "scale=180:320",
+             "-q:v", "5", str(thumb)], check=True)
+        with open(clip, "rb") as vf, open(thumb, "rb") as tf:
+            r = requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
+                data={"chat_id": str(CHAT_ID),
+                      "supports_streaming": "true",
+                      "width": "480", "height": "854",
+                      "duration": str(secs),
+                      "caption": f"Preview {mins} မိနစ် ✓"},
+                files={"video": (clip.name, vf, "video/mp4"),
+                       "thumbnail": (thumb.name, tf, "image/jpeg")},
+                timeout=600)
+        ok = bool(r.json().get("ok"))
+        print("preview clip sendVideo ok:", ok, flush=True)
+        return ok
+    except Exception as e:
+        print("preview clip failed (non-fatal):", e, flush=True)
+        return False
+
 def main_deliver_test():
     """MODE=deliver_test: fetch the sample output from this job's
     release and send it to CHAT_ID via deliver_video_file()."""
@@ -4182,6 +4238,8 @@ def main_render():
         delivered = deliver_video_file(out, cover=cover)
     except Exception as e:
         print("local delivery failed:", e, flush=True)
+    if delivered:
+        send_preview_clip(out, cfg)
     fields = {"title": title, "stage": "done", "pct": 100,
               "result": video_url, "delivered": bool(delivered),
               "label": "ပြီးပါပြီ ✓"}
