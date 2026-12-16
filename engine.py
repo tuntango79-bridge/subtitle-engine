@@ -139,7 +139,7 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
 '''
 
 DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.0, "blur_y": 0.7275,
-               "blur_w": 1.0, "blur_h": 0.09, "font_size": 3.2,
+               "blur_w": 1.0, "blur_h": 0.09, "blur_strength": 50, "font_size": 3.2,
                "font_colour": "#ffffff", "caption_bg": False,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
                "logo_x": 0.72, "logo_y": 0.02, "logo_colour": "#ffffff",
@@ -164,6 +164,10 @@ def normalize_cfg(cfg):
         cfg["volume"] = min(2.0, max(0.0, float(cfg.get("volume", 1.0))))
     except Exception:
         cfg["volume"] = 1.0
+    try:
+        cfg["blur_strength"] = min(100.0, max(0.0, float(cfg.get("blur_strength", 50))))
+    except Exception:
+        cfg["blur_strength"] = 50.0
     cfg["caption_bg"] = bool(cfg.get("caption_bg"))
     cfg["logo_enable"] = bool(cfg.get("logo_enable", True))
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(cfg.get("logo_colour") or "")):
@@ -2234,7 +2238,7 @@ def _render_plan(video, cfg):
             "colour": colour, "blur": blur, "bx": bx, "by": by,
             "bw": bw, "bh": bh, "band_cy": band_cy,
             "volume": cfg["volume"], "caption_bg": cfg["caption_bg"],
-            "blur_r": max(1, min(20, bh // 4 - 1)),
+            "blur_r": max(1, min(40, round(max(1, min(20, bh // 4 - 1)) * cfg.get("blur_strength", 50) / 50))),
             "logo_x": int(W * cfg["logo_x"]),
             "logo_y": int(H * cfg["logo_y"]),
             "audio": has_audio(video)}
