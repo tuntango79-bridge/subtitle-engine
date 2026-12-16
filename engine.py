@@ -906,6 +906,58 @@ def make_previews(video, duration, quiet=False):
     return paths
 
 
+def preview_pages_urls(n):
+    """GitHub Pages URLs for preview chunks. Release assets are
+    served as application/octet-stream + Content-Disposition:
+    attachment (verified by curl), which Telegram Android
+    WebView's media stack can refuse -> black editor. Pages
+    serves video/mp4 + Accept-Ranges + CORS *. Requires Pages
+    enabled once on this repo, source branch `previews`."""
+    owner, _, repo = GH_REPO.partition("/")
+    if not owner or not repo:
+        return []
+    return [f"https://{owner}.github.io/{repo}/job-{JOB_ID}/"
+            f"preview_{i}.mp4" for i in range(n)]
+
+
+def push_previews_pages(paths):
+    """Force-push preview chunks to the orphan `previews` branch
+    (latest job only — bounds repo/Pages size; release copies
+    remain as fallback). Returns Pages URLs or [] on failure;
+    never fatal to the draft."""
+    urls = preview_pages_urls(len(paths))
+    if not urls or not GH_TOKEN:
+        return []
+    try:
+        import shutil, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            dest = td / f"job-{JOB_ID}"
+            dest.mkdir()
+            for p in paths:
+                shutil.copy(p, dest / pathlib.Path(p).name)
+            (td / ".nojekyll").write_text("")
+            env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+            def git(*a):
+                subprocess.run(["git", "-C", str(td), *a], check=True,
+                               env=env, capture_output=True, text=True)
+            git("init", "-q", "-b", "previews")
+            git("config", "user.email", "engine@local")
+            git("config", "user.name", "subtitle-engine")
+            git("add", "-A")
+            git("commit", "-q", "-m", f"previews job-{JOB_ID}")
+            git("push", "-q", "--force",
+                f"https://x-access-token:{GH_TOKEN}@github.com/"
+                f"{GH_REPO}.git", "HEAD:previews")
+        print("previews pushed to Pages branch:", len(urls),
+              flush=True)
+        return urls
+    except Exception as e:
+        print("preview Pages push failed (release fallback):", e,
+              flush=True)
+        return []
+
+
 # ------------------------------------------------------------------ ASR
 # Groq free tier (whisper-large-v3): 20 RPM, 2,000 RPD, 7,200 audio
 # seconds/hour, 28,800 audio seconds/day (org-level). A 240 s chunk
@@ -3430,6 +3482,11 @@ def main_draft():
                            for pv in preview_box["paths"]]
                 upload_box["preview_urls"] = [f.result()
                                               for f in pv_futs]
+            # Pages copies play in Telegram WebView (video/mp4);
+            # release copies stay as app-side fallback.
+            pages = push_previews_pages(preview_box["paths"])
+            if pages:
+                upload_box["preview_urls"] = pages
         except Exception as e:
             upload_box["error"] = e
             source_uploaded.set()
@@ -3587,7 +3644,7 @@ def main_draft():
     if "error" in preview_box:
         fail("Preview ဖန်တီး", preview_box["error"])
     n_previews = max(1, math.ceil(duration / PREVIEW_CHUNK_S))
-    preview_urls = [
+    preview_urls = preview_pages_urls(n_previews) or [
         f"https://github.com/{GH_REPO}/releases/download/"
         f"job-{JOB_ID}/preview_{i}.mp4"
         for i in range(n_previews)]
