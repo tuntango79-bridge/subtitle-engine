@@ -17,14 +17,14 @@ jobs:
             curl -sL --retry 3 -o "full-$id.mp4" "https://github.com/tuntango79-bridge/subtitle-engine/releases/download/job-$id/output.mp4"
             ls -la "full-$id.mp4"
             ffmpeg -y -loglevel error -i "full-$id.mp4" -t 300 \
-              -vf "scale=480:-2" -c:v libx264 -preset veryfast -crf 28 -maxrate 800k -bufsize 1600k \
+              -vf "scale=480:854:force_original_aspect_ratio=decrease,pad=480:854:(ow-iw)/2:(oh-ih)/2,setsar=1" -c:v libx264 -preset veryfast -crf 28 -maxrate 800k -bufsize 1600k \
               -c:a aac -b:a 96k -movflags +faststart "preview5-$id.mp4"
             ls -la "preview5-$id.mp4"
             curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo" \
               -F chat_id=6404771660 \
               -F video=@"preview5-$id.mp4" \
               -F caption="Preview ၅ မိနစ် ✓ ($id)" \
-              -F supports_streaming=true | head -c 500; echo
+              -F width=480 -F height=854 -F duration=300 -F supports_streaming=true | head -c 500; echo
             rm -f "full-$id.mp4"
           done
           echo DONE
