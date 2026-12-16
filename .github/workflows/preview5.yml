@@ -20,9 +20,12 @@ jobs:
               -vf "scale=480:854:force_original_aspect_ratio=decrease,pad=480:854:(ow-iw)/2:(oh-ih)/2,setsar=1" -c:v libx264 -preset veryfast -crf 28 -maxrate 800k -bufsize 1600k \
               -c:a aac -b:a 96k -movflags +faststart "preview5-$id.mp4"
             ls -la "preview5-$id.mp4"
+            ffmpeg -y -loglevel error -ss 10 -i "preview5-$id.mp4" -frames:v 1 -vf "scale=180:320" -q:v 5 "thumb-$id.jpg"
+            ls -la "thumb-$id.jpg"
             curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo" \
               -F chat_id=6404771660 \
               -F video=@"preview5-$id.mp4" \
+              -F thumbnail=@"thumb-$id.jpg" \
               -F caption="Preview ၅ မိနစ် ✓ ($id)" \
               -F width=480 -F height=854 -F duration=300 -F supports_streaming=true | head -c 500; echo
             rm -f "full-$id.mp4"
