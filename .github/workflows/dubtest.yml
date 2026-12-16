@@ -1,0 +1,72 @@
+name: dubtest
+on: workflow_dispatch
+jobs:
+  dubtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install ffmpeg + gTTS
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q gTTS
+      - name: Dub first 5min and send to bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          set -e
+          ID=1cec5ae3ad
+          curl -sL --retry 3 -o segs.json "https://github.com/tuntango79-bridge/subtitle-engine/releases/download/job-$ID/aligned-segs.json"
+          curl -sL --retry 3 -o preview_0.mp4 "https://github.com/tuntango79-bridge/subtitle-engine/releases/download/job-$ID/preview_0.mp4"
+          ls -la segs.json preview_0.mp4
+          python3 - <<'PY'
+          import json, subprocess, os, time
+          from gtts import gTTS
+          segs=[s for s in json.load(open('segs.json'))['segs'] if s['start']<300 and s.get('my','').strip()]
+          print('cues',len(segs))
+          # merge close cues into chunks (gap<0.5s, max 12s span)
+          chunks=[]
+          for s in segs:
+              if chunks and s['start']-chunks[-1]['end']<0.5 and s['end']-chunks[-1]['start']<12:
+                  chunks[-1]['end']=s['end']; chunks[-1]['my']+=' '+s['my']
+              else:
+                  chunks.append(dict(s))
+          print('chunks',len(chunks))
+          os.makedirs('tts',exist_ok=True)
+          ok=[]
+          for i,c in enumerate(chunks):
+              p=f'tts/{i}.mp3'
+              for attempt in range(3):
+                  try:
+                      gTTS(c['my'],lang='my').save(p); break
+                  except Exception as e:
+                      print(i,'tts err',e); time.sleep(3)
+              if os.path.exists(p) and os.path.getsize(p)>500:
+                  dur=float(subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration','-of','csv=p=0',p]))
+                  slot=max(c['end']-c['start'],1.0)
+                  tempo=min(max(dur/slot,0.8),1.7)
+                  ok.append((i,c['start'],tempo))
+                  print(i,round(c['start'],1),'dur',round(dur,1),'slot',round(slot,1),'tempo',round(tempo,2))
+          # build mix: ducked original + delayed tts
+          inputs=['-i','preview_0.mp4']
+          for i,_,_ in ok: inputs+=['-i',f'tts/{i}.mp3']
+          fc=['[0:a]volume=0.12[bg]']
+          labels=['[bg]']
+          for n,(i,start,tempo) in enumerate(ok):
+              ms=int(start*1000)
+              fc.append(f'[{n+1}:a]atempo={tempo:.2f},adelay={ms}|{ms},volume=1.4[a{n}]')
+              labels.append(f'[a{n}]')
+          fc.append(''.join(labels)+f'amix=inputs={len(labels)}:normalize=0[aout]')
+          cmd=['ffmpeg','-y','-loglevel','error']+inputs+['-filter_complex',';'.join(fc),
+               '-map','0:v','-map','[aout]','-t','300','-c:v','copy','-c:a','aac','-b:a','128k',
+               '-movflags','+faststart','dub5.mp4']
+          subprocess.run(cmd,check=True)
+          print('dub5',os.path.getsize('dub5.mp4'))
+          PY
+          ffmpeg -y -loglevel error -ss 10 -i dub5.mp4 -frames:v 1 -vf "scale=180:320" -q:v 5 thumb.jpg
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo" \
+            -F chat_id=6404771660 \
+            -F video=@"dub5.mp4" \
+            -F thumbnail=@"thumb.jpg" \
+            -F caption="Dubbing စမ်းသပ် ၅ မိနစ် ✓" \
+            -F width=480 -F height=854 -F duration=300 -F supports_streaming=true | head -c 500; echo
+          echo DONE
