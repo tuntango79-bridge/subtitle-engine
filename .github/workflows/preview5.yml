@@ -1,0 +1,30 @@
+name: preview5
+on: workflow_dispatch
+jobs:
+  preview5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Download finals, cut 5min, send to bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          set -e
+          for id in 1cec5ae3ad 1d7cabf2ae; do
+            echo "== $id =="
+            curl -sL --retry 3 -o "full-$id.mp4" "https://github.com/tuntango79-bridge/subtitle-engine/releases/download/job-$id/output.mp4"
+            ls -la "full-$id.mp4"
+            ffmpeg -y -loglevel error -i "full-$id.mp4" -t 300 \
+              -vf "scale=480:-2" -c:v libx264 -preset veryfast -crf 28 -maxrate 800k -bufsize 1600k \
+              -c:a aac -b:a 96k -movflags +faststart "preview5-$id.mp4"
+            ls -la "preview5-$id.mp4"
+            curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo" \
+              -F chat_id=6404771660 \
+              -F video=@"preview5-$id.mp4" \
+              -F caption="Preview ၅ မိနစ် ✓ ($id)" \
+              -F supports_streaming=true | head -c 500; echo
+            rm -f "full-$id.mp4"
+          done
+          echo DONE
