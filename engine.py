@@ -138,8 +138,8 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
   phrases with a space instead. No full stops at the end of lines.
 '''
 
-DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.0, "blur_y": 0.7275,
-               "blur_w": 1.0, "blur_h": 0.09, "blur_strength": 50, "font_size": 3.2,
+DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.1, "blur_y": 0.7475,
+               "blur_w": 0.8, "blur_h": 0.05, "blur_strength": 50, "font_size": 3.2,
                "font_colour": "#ffffff", "caption_bg": False,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
                "logo_x": 0.72, "logo_y": 0.02, "logo_colour": "#ffffff",
