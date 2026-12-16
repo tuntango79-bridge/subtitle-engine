@@ -1,0 +1,8 @@
+name: menu
+on: workflow_dispatch
+jobs:
+  menu:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          curl -s -X POST "https://api.telegram.org/bot${{ secrets.BOT_TOKEN }}/setChatMenuButton" -H 'Content-Type: application/json' -d '{"menu_button":{"type":"web_app","text":"Sub helper","web_app":{"url":"https://tuntango79.neocities.org/subtitle2/"}}}'
