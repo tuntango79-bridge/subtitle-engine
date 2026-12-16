@@ -1,0 +1,32 @@
+name: checkvd
+on: workflow_dispatch
+jobs:
+  c:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          python3 - <<'PY'
+          import os,json,urllib.request
+          tok=os.environ['BOT_TOKEN']
+          def api(m,**kw):
+              req=urllib.request.Request(f'https://api.telegram.org/bot{tok}/{m}',data=json.dumps(kw).encode(),headers={'Content-Type':'application/json'})
+              return json.load(urllib.request.urlopen(req))
+          ups=api('getUpdates',offset=-5)['result']
+          print(json.dumps(ups)[:3000])
+          for u in reversed(ups):
+              msg=u.get('message',{})
+              v=msg.get('video') or msg.get('document')
+              if v:
+                  f=api('getFile',file_id=v['file_id'])['result']
+                  print('FILE',f['file_path'],f.get('file_size'))
+                  urllib.request.urlretrieve(f"https://api.telegram.org/file/bot{tok}/{f['file_path']}","vd.mp4")
+                  break
+          PY
+          ffmpeg -y -loglevel error -ss 30 -i vd.mp4 -frames:v 1 frame.jpg || ffmpeg -y -loglevel error -i vd.mp4 -frames:v 1 frame.jpg
+          ls -la frame.jpg
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame
+          path: frame.jpg
