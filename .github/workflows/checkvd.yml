@@ -207,20 +207,48 @@ jobs:
                         (f.get("result") or {}).get("file_size"), flush=True)
                   assert f.get("ok"), str(f)[:500]
                   fp = f["result"]["file_path"]
-                  # file_path is absolute inside the container under
-                  # /var/lib/telegram-bot-api, which is ./tgdata here.
-                  try:
-                      local_path = data_dir / pathlib.Path(fp).relative_to(
-                          "/var/lib/telegram-bot-api")
-                  except ValueError:
-                      local_path = pathlib.Path(fp)
-                  if not local_path.exists():
-                      cands = [q for q in data_dir.rglob("*") if q.is_file()]
-                      assert cands, "downloaded file not found under tgdata: " + str(fp)
-                      local_path = max(cands, key=lambda q: q.stat().st_size)
-                  print("downloaded to", local_path,
-                        local_path.stat().st_size, flush=True)
-                  shutil.copyfile(local_path, src)
+                  # Expected size: getFile result, else the update's
+                  # file_size, else this film's known size. The local
+                  # server dir also holds binlog files (often the only
+                  # files visible without sudo, and sometimes larger
+                  # than expected) -- never pick those.
+                  expected = (f["result"].get("file_size") or fsize
+                              or 339827585)
+                  # Container files are root-owned and may be unreadable
+                  # / untraversable as runner, so list with sudo find
+                  # (size + path) instead of rglob/stat.
+                  listing = subprocess.run(
+                      ["sudo", "find", str(data_dir), "-type", "f",
+                       "-printf", "%s\t%p\n"],
+                      check=True, capture_output=True, text=True).stdout
+                  cands = []
+                  for line in listing.splitlines():
+                      sz, _, path = line.partition("\t")
+                      if not sz.isdigit() or not path:
+                          continue
+                      name = pathlib.Path(path).name.lower()
+                      if "binlog" in name or name.endswith(".binlog"):
+                          continue
+                      cands.append((int(sz), pathlib.Path(path)))
+                  print("tgdata candidates (binlog ignored):",
+                        [(sz, str(q)) for sz, q in
+                         sorted(cands, reverse=True)[:10]],
+                        "expected:", expected, flush=True)
+                  assert cands, ("downloaded file not found under tgdata: "
+                                 + str(fp))
+                  exact = [c for c in cands if c[0] == expected]
+                  # Largest file matching the expected size; if none
+                  # matches exactly, largest non-binlog file overall.
+                  size, local_path = max(exact or cands,
+                                         key=lambda c: c[0])
+                  print("downloaded to", local_path, size,
+                        "exact_size_match:", bool(exact), flush=True)
+                  assert size >= 1_000_000, "downloaded file too small"
+                  # Root-owned: copy with sudo, then make readable.
+                  subprocess.run(["sudo", "cp", "--", str(local_path),
+                                  str(src)], check=True)
+                  subprocess.run(["sudo", "chmod", "644", str(src)],
+                                 check=True)
               finally:
                   try:
                       requests.post(f"{LOCAL}/logOut", timeout=30)
