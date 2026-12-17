@@ -312,6 +312,28 @@ def main():
             # Owner lock: silently ignore everyone but the owner.
             if (msg.get("from") or {}).get("id") != OWNER_ID:
                 continue
+            # Video/document sent to the bot = a source film (e.g.
+            # forwarded without forward tag from a private channel).
+            # Hand its file_id to checkvd.yml, which downloads it via
+            # a local Bot API server and submits a draft job. Without
+            # this the update was silently consumed and the file_id
+            # lost (2026-12-17).
+            vid = msg.get("video") or msg.get("document")
+            if vid and (msg.get("video") or str(
+                    vid.get("mime_type") or "").startswith("video")):
+                chat = (msg.get("chat") or {}).get("id")
+                tg("sendMessage", chat_id=chat,
+                   text="လက်ခံပြီး ✓ လုပ်နေပါတယ်…",
+                   reply_to_message_id=msg.get("message_id"))
+                gh_dispatch("checkvd.yml",
+                            {"file_id": vid.get("file_id", ""),
+                             "file_unique_id":
+                                 vid.get("file_unique_id", ""),
+                             "src_label": "telegram-video-"
+                                 + str(vid.get("file_unique_id", "")),
+                             "title": (msg.get("caption") or "")[:80]})
+                processed += 1
+                continue
             text = msg.get("text") or msg.get("caption") or ""
             m = re.search(r"https?://\S+", text)
             chat = (msg.get("chat") or {}).get("id")
