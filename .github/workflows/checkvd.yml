@@ -1,32 +1,265 @@
 name: checkvd
-on: workflow_dispatch
+# Fetch a video the owner sent to @tuntangosubot and submit it as a
+# subtitle draft job. Manual run: finds the latest owner video via
+# getUpdates (negative offset, so it also sees updates the watcher
+# already passed). Watcher run: file_id passed directly.
+# Download uses a LOCAL Bot API server (2GB) when file >19MB, since
+# cloud getFile caps at 20MB. Source is uploaded as source.mp4 to
+# release job-<id>; process.yml draft then reuses it (release-source
+# -first in engine.py) with src_url only as the checkpoint key.
+on:
+  workflow_dispatch:
+    inputs:
+      file_id:
+        required: false
+        default: ""
+        type: string
+      file_unique_id:
+        required: false
+        default: ""
+        type: string
+      src_label:
+        required: false
+        default: "https://t.me/c/4333446467/2225"
+        type: string
+      title:
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: checkvd
+  cancel-in-progress: false
+
 jobs:
-  c:
+  fetch:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
-      - run: |
-          python3 - <<'PY'
-          import os,json,urllib.request
-          tok=os.environ['BOT_TOKEN']
-          def api(m,**kw):
-              req=urllib.request.Request(f'https://api.telegram.org/bot{tok}/{m}',data=json.dumps(kw).encode(),headers={'Content-Type':'application/json'})
-              return json.load(urllib.request.urlopen(req))
-          ups=api('getUpdates',offset=-5)['result']
-          print(json.dumps(ups)[:3000])
-          for u in reversed(ups):
-              msg=u.get('message',{})
-              v=msg.get('video') or msg.get('document')
-              if v:
-                  f=api('getFile',file_id=v['file_id'])['result']
-                  print('FILE',f['file_path'],f.get('file_size'))
-                  urllib.request.urlretrieve(f"https://api.telegram.org/file/bot{tok}/{f['file_path']}","vd.mp4")
-                  break
-          PY
-          ffmpeg -y -loglevel error -ss 30 -i vd.mp4 -frames:v 1 frame.jpg || ffmpeg -y -loglevel error -i vd.mp4 -frames:v 1 frame.jpg
-          ls -la frame.jpg
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+      - name: Fetch video and submit draft job
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: frame
-          path: frame.jpg
+          GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          IN_FILE_ID: ${{ inputs.file_id }}
+          IN_UNIQUE: ${{ inputs.file_unique_id }}
+          SRC_LABEL: ${{ inputs.src_label }}
+          IN_TITLE: ${{ inputs.title }}
+        run: |
+          pip install -q requests
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shutil, subprocess, time
+          import requests
+
+          TOK = os.environ["BOT_TOKEN"]
+          GH = os.environ["GH_TOKEN"]
+          REPO = os.environ["GH_REPO"]
+          OWNER = 6404771660
+          CLOUD = f"https://api.telegram.org/bot{TOK}"
+          LOCAL = f"http://127.0.0.1:8081/bot{TOK}"
+          SRC_LABEL = os.environ.get("SRC_LABEL") or "telegram-video"
+
+          def tg(base, method, timeout=60, **kw):
+              r = requests.post(f"{base}/{method}", json=kw, timeout=timeout)
+              try:
+                  return r.json()
+              except Exception:
+                  return {"ok": False, "status": r.status_code,
+                          "text": r.text[:300]}
+
+          def mask(s):
+              s = str(s or "")
+              return s[:8] + "..." + s[-4:] if len(s) > 14 else s
+
+          # ---- 1. find the video (input file_id, else getUpdates) ----
+          file_id = os.environ.get("IN_FILE_ID") or ""
+          unique = os.environ.get("IN_UNIQUE") or ""
+          fsize = 0
+          title = os.environ.get("IN_TITLE") or ""
+          if not file_id:
+              wh = tg(CLOUD, "getWebhookInfo")
+              print("pending_update_count:",
+                    (wh.get("result") or {}).get("pending_update_count"),
+                    flush=True)
+              updates = []
+              for off in (-20, 0):
+                  d = tg(CLOUD, "getUpdates", offset=off, timeout=0,
+                         allowed_updates=["message"])
+                  updates = d.get("result") or []
+                  print(f"getUpdates offset={off}: {len(updates)} update(s)",
+                        flush=True)
+                  if updates:
+                      break
+              best = None
+              for u in updates:
+                  msg = u.get("message") or {}
+                  v = msg.get("video") or msg.get("document")
+                  frm = (msg.get("from") or {}).get("id")
+                  print("update", u.get("update_id"), "from", frm,
+                        "date", msg.get("date"),
+                        "video" if msg.get("video") else
+                        "document" if msg.get("document") else "text",
+                        (v or {}).get("duration"), (v or {}).get("file_size"),
+                        mask((v or {}).get("file_unique_id")), flush=True)
+                  if v and frm == OWNER:
+                      if msg.get("document") and not str(
+                              v.get("mime_type") or "").startswith("video"):
+                          continue
+                      best = (msg, v)  # keep latest
+              if not best:
+                  print("NO_VIDEO_FOUND: no owner video in recent updates; "
+                        "owner must resend the video to the bot, then "
+                        "rerun this workflow immediately.", flush=True)
+                  raise SystemExit(3)
+              msg, v = best
+              file_id = v["file_id"]
+              unique = v.get("file_unique_id") or file_id
+              fsize = v.get("file_size") or 0
+              title = title or (msg.get("caption") or "").strip()[:80] \
+                  or v.get("file_name") or ""
+          title = title or "Telegram ကား"
+          job_id = hashlib.sha1((unique or file_id).encode()).hexdigest()[:10]
+          print(f"file_id={mask(file_id)} unique={mask(unique)} "
+                f"size={fsize} job_id={job_id} title={title}", flush=True)
+
+          # ---- 2. release job-<id>; reuse source.mp4 if already there ----
+          hdr = {"Authorization": f"Bearer {GH}",
+                 "Accept": "application/vnd.github+json",
+                 "User-Agent": "subtitle-fetchvd"}
+          r = requests.post(f"https://api.github.com/repos/{REPO}/releases",
+                            headers=hdr, timeout=60,
+                            json={"tag_name": f"job-{job_id}", "name": title,
+                                  "body": f"Burmese subtitles - job {job_id}"})
+          if r.status_code == 422:
+              r = requests.get(
+                  f"https://api.github.com/repos/{REPO}/releases/tags/"
+                  f"job-{job_id}", headers=hdr, timeout=60)
+          r.raise_for_status()
+          rel = r.json()
+          assets = requests.get(rel["assets_url"] + "?per_page=100",
+                                headers=hdr, timeout=60).json()
+          have = next((a for a in assets if a.get("name") == "source.mp4"
+                       and (a.get("size") or 0) >= 1_000_000), None)
+
+          # ---- 3. download (cloud <=19MB, else local Bot API server) ----
+          src = pathlib.Path("source.mp4")
+          if have:
+              print(f"source.mp4 already on release ({have['size']} bytes) "
+                    "- skipping download", flush=True)
+          elif fsize and fsize <= 19_000_000:
+              f = tg(CLOUD, "getFile", file_id=file_id)
+              assert f.get("ok"), f
+              url = (f"https://api.telegram.org/file/bot{TOK}/"
+                     f"{f['result']['file_path']}")
+              with requests.get(url, stream=True, timeout=1800) as resp:
+                  resp.raise_for_status()
+                  with open(src, "wb") as fh:
+                      for chunk in resp.iter_content(1 << 20):
+                          fh.write(chunk)
+          else:
+              api_id, api_hash = os.environ.get("TG_API_ID"), \
+                  os.environ.get("TG_API_HASH")
+              assert api_id and api_hash, "TG_API_ID/HASH secrets missing"
+              data_dir = pathlib.Path("tgdata").resolve()
+              data_dir.mkdir(exist_ok=True)
+              subprocess.run(["docker", "rm", "-f", "tgapi"],
+                             capture_output=True)
+              subprocess.run(
+                  ["docker", "run", "-d", "--name", "tgapi",
+                   "-p", "8081:8081",
+                   "-v", f"{data_dir}:/var/lib/telegram-bot-api",
+                   "-e", f"TELEGRAM_API_ID={api_id}",
+                   "-e", f"TELEGRAM_API_HASH={api_hash}",
+                   "-e", "TELEGRAM_LOCAL=1",
+                   "aiogram/telegram-bot-api:latest"],
+                  check=True, capture_output=True, text=True)
+              try:
+                  for _ in range(30):
+                      try:
+                          requests.get(f"{LOCAL}/getMe", timeout=5)
+                          break
+                      except Exception:
+                          time.sleep(2)
+                  print("cloud logOut:",
+                        requests.post(f"{CLOUD}/logOut",
+                                      timeout=60).status_code, flush=True)
+                  ok = False
+                  for _ in range(30):
+                      try:
+                          if requests.get(f"{LOCAL}/getMe",
+                                          timeout=10).json().get("ok"):
+                              ok = True
+                              break
+                      except Exception:
+                          pass
+                      time.sleep(2)
+                  assert ok, "bot not live on local server"
+                  f = tg(LOCAL, "getFile", timeout=3600, file_id=file_id)
+                  print("local getFile ok:", f.get("ok"),
+                        (f.get("result") or {}).get("file_size"), flush=True)
+                  assert f.get("ok"), str(f)[:500]
+                  fp = f["result"]["file_path"]
+                  # file_path is absolute inside the container under
+                  # /var/lib/telegram-bot-api, which is ./tgdata here.
+                  try:
+                      local_path = data_dir / pathlib.Path(fp).relative_to(
+                          "/var/lib/telegram-bot-api")
+                  except ValueError:
+                      local_path = pathlib.Path(fp)
+                  if not local_path.exists():
+                      cands = [q for q in data_dir.rglob("*") if q.is_file()]
+                      assert cands, "downloaded file not found under tgdata: " + str(fp)
+                      local_path = max(cands, key=lambda q: q.stat().st_size)
+                  print("downloaded to", local_path,
+                        local_path.stat().st_size, flush=True)
+                  shutil.copyfile(local_path, src)
+              finally:
+                  try:
+                      requests.post(f"{LOCAL}/logOut", timeout=30)
+                      print("local logOut done (cloud restored)", flush=True)
+                  except Exception as e:
+                      print("local logOut failed:", e, flush=True)
+                  subprocess.run(["docker", "rm", "-f", "tgapi"],
+                                 capture_output=True)
+
+          if not have:
+              size = src.stat().st_size
+              probe = subprocess.run(
+                  ["ffprobe", "-v", "error", "-show_entries",
+                   "format=duration", "-of", "json", str(src)],
+                  capture_output=True, text=True)
+              print("source bytes:", size, "probe:", probe.stdout.strip(),
+                    flush=True)
+              assert size >= 1_000_000, "source too small / download broken"
+              for a in assets:
+                  if a.get("name") == "source.mp4":
+                      requests.delete(a["url"], headers=hdr, timeout=60)
+              up = rel["upload_url"].split("{")[0] + "?name=source.mp4"
+              with open(src, "rb") as fh:
+                  r = requests.post(
+                      up, headers={**hdr, "Content-Type": "video/mp4"},
+                      data=fh, timeout=3600)
+              r.raise_for_status()
+              print("source.mp4 uploaded:", r.json().get("size"), flush=True)
+
+          # ---- 4. dispatch draft + tell owner ----
+          r = requests.post(
+              f"https://api.github.com/repos/{REPO}/actions/workflows/"
+              "process.yml/dispatches", headers=hdr, timeout=60,
+              json={"ref": "main", "inputs": {
+                  "src_url": SRC_LABEL, "chat_id": str(OWNER),
+                  "message_id": "", "job_id": job_id, "mode": "draft"}})
+          print("dispatch process.yml: HTTP", r.status_code, flush=True)
+          assert r.status_code == 204, r.text[:300]
+          tg(CLOUD, "sendMessage", chat_id=OWNER,
+             text="လက်ခံပြီး ✓ လုပ်နေပါတယ်…")
+          print(f"SUBMITTED job_id={job_id} title={title}", flush=True)
+          PY
