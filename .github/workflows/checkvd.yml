@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Ensure ffmpeg
-        run: command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+        run: ffmpeg -version | head -1
       - name: Fetch video and submit draft job
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -91,7 +91,7 @@ jobs:
                     flush=True)
               updates = []
               for off in (-20, 0):
-                  d = tg(CLOUD, "getUpdates", offset=off, timeout=0,
+                  d = tg(CLOUD, "getUpdates", offset=off, timeout=30,
                          allowed_updates=["message"])
                   updates = d.get("result") or []
                   print(f"getUpdates offset={off}: {len(updates)} update(s)",
