@@ -41,7 +41,22 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Ensure ffmpeg
-        run: ffmpeg -version | head -1
+        # ffprobe is only used for a non-fatal duration log line, so
+        # never let a missing/slow apt install block the fetch:
+        # install with a hard timeout, warn and continue on failure
+        # (the probe below is skipped when ffprobe is absent).
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+            ffmpeg -version | head -1
+            ffprobe -version | head -1
+          else
+            echo "ffmpeg/ffprobe missing - installing via apt (timeout 180s)..."
+            timeout 180 sudo apt-get update -qq \
+              && timeout 180 sudo apt-get install -y -qq ffmpeg \
+              || echo "::warning::ffmpeg install failed or timed out - ffprobe probe will be skipped"
+            command -v ffprobe >/dev/null 2>&1 && ffprobe -version | head -1 \
+              || echo "ffprobe still missing - continuing without probe"
+          fi
       - name: Fetch video and submit draft job
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -260,11 +275,21 @@ jobs:
 
           if not have:
               size = src.stat().st_size
-              probe = subprocess.run(
-                  ["ffprobe", "-v", "error", "-show_entries",
-                   "format=duration", "-of", "json", str(src)],
-                  capture_output=True, text=True)
-              print("source bytes:", size, "probe:", probe.stdout.strip(),
+              # Probe is informational only: skip it if ffprobe is
+              # missing (apt install may have failed/timed out) or
+              # errors, instead of crashing the whole submit.
+              probe_out = "skipped (ffprobe missing)"
+              if shutil.which("ffprobe"):
+                  try:
+                      probe = subprocess.run(
+                          ["ffprobe", "-v", "error", "-show_entries",
+                           "format=duration", "-of", "json", str(src)],
+                          capture_output=True, text=True, timeout=120)
+                      probe_out = probe.stdout.strip() or \
+                          f"rc={probe.returncode} {probe.stderr.strip()[:200]}"
+                  except Exception as e:
+                      probe_out = f"skipped ({e})"
+              print("source bytes:", size, "probe:", probe_out,
                     flush=True)
               assert size >= 1_000_000, "source too small / download broken"
               for a in assets:
