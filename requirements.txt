@@ -3,3 +3,4 @@ faster-whisper
 Pillow
 rapidocr-onnxruntime
 numpy
+yt-dlp[default,curl-cffi]

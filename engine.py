@@ -676,8 +676,8 @@ def _get_text(url, referer=""):
     return r.text
 
 
-def download_hls(master_url, work):
-    lines = [l.strip() for l in _get_text(master_url).splitlines()
+def download_hls(master_url, work, referer=""):
+    lines = [l.strip() for l in _get_text(master_url, referer).splitlines()
              if l.strip()]
     variant, best, audio_url = None, -1, None
     for l in lines:
@@ -694,7 +694,7 @@ def download_hls(master_url, work):
                 best, variant = bw, nxt
     if variant:
         master_url = urllib.parse.urljoin(master_url, variant)
-        lines = [l.strip() for l in _get_text(master_url).splitlines()
+        lines = [l.strip() for l in _get_text(master_url, referer).splitlines()
                  if l.strip()]
     init_url, seg_urls = None, []
     for l in lines:
@@ -713,7 +713,7 @@ def download_hls(master_url, work):
         i, u = pair
         p = seg_dir / f"s{i:05d}.part"
         with requests.get(u, headers={**BROWSER_HEADERS,
-                          "Referer": master_url}, stream=True,
+                          "Referer": referer or master_url}, stream=True,
                           timeout=300) as r:
             r.raise_for_status()
             with open(p, "wb") as f:
@@ -741,7 +741,7 @@ def download_hls(master_url, work):
         "-show_entries","stream=index","-of","csv=p=0",str(joined)],
         capture_output=True, text=True).stdout.strip()
     if not probe and audio_url:
-        alines=[l.strip() for l in _get_text(audio_url).splitlines() if l.strip()]
+        alines=[l.strip() for l in _get_text(audio_url, referer).splitlines() if l.strip()]
         asegs=[urllib.parse.urljoin(audio_url,l) for l in alines if not l.startswith("#")]
         ainit=None
         for l in alines:
@@ -768,6 +768,10 @@ def download_direct(url, work):
     with requests.get(url, headers={"User-Agent": UA}, stream=True,
                       timeout=120) as r:
         r.raise_for_status()
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            raise RuntimeError(
+                f"link က video file မဟုတ်ဘဲ web page ဖြစ်နေတယ် ({ctype})")
         with open(p, "wb") as f:
             for chunk in r.iter_content(1 << 20):
                 f.write(chunk)
@@ -780,11 +784,79 @@ def title_from_url(url):
     return re.sub(r"\.(mp4|mkv|webm|mov)$", "", name, flags=re.I) or JOB_ID
 
 
+def dailymotion_source(page_url):
+    """Dailymotion page -> player metadata -> HLS master ('auto').
+    Without this the page HTML itself was saved as source.mp4 and
+    ffprobe died right after the 5% 'download done' status
+    (job 74ab8839e8, run 50344560174). The signed manifest URL is
+    IP-bound, so metadata + manifest must be fetched from the same
+    host/IP — true on a GitHub runner."""
+    m = re.search(r"(?:video/|embed/video/|dai\.ly/)([a-z0-9]+)",
+                  page_url, re.I)
+    if not m:
+        raise RuntimeError("Dailymotion video id မတွေ့ဘူး")
+    vid = m.group(1)
+    sess = requests.Session()  # keep v1st cookie across hops
+    r = sess.get(
+        f"https://www.dailymotion.com/player/metadata/video/{vid}",
+        headers={**BROWSER_HEADERS, "Referer": page_url}, timeout=60)
+    r.raise_for_status()
+    data = r.json()
+    quals = data.get("qualities") or {}
+    # 'auto' is the HLS master; fall back to any mpegURL entry.
+    for entries in [quals.get("auto") or []] + list(quals.values()):
+        for e in entries or []:
+            if "mpegurl" in (e.get("type") or "").lower() and e.get("url"):
+                return e["url"], (data.get("title") or "").strip()
+    raise RuntimeError("Dailymotion HLS stream မတွေ့ဘူး")
+
+
+def download_dailymotion(page_url, work):
+    """Dailymotion CDN 403s plain clients (TLS fingerprint check on
+    the signed manifest); yt-dlp + curl_cffi Chrome impersonation
+    is the proven route. Returns (path, title)."""
+    import yt_dlp
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    opts = {
+        "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
+        "merge_output_format": "mp4",
+        "outtmpl": str(work / "source.%(ext)s"),
+        "impersonate": ImpersonateTarget.from_str("chrome"),
+        "concurrent_fragment_downloads": 8,
+        "retries": 5, "fragment_retries": 5,
+        "quiet": True, "no_warnings": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(page_url, download=True)
+    dest = work / "source.mp4"
+    if not dest.exists():
+        cand = sorted(work.glob("source.*"))
+        if not cand:
+            raise RuntimeError("Dailymotion download: file မထွက်ဘူး")
+        if cand[0].suffix.lower() != ".mp4":
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+                            "-i", str(cand[0]), "-c", "copy",
+                            "-movflags", "+faststart", str(dest)],
+                           check=True)
+        else:
+            cand[0].rename(dest)
+    return dest, (info.get("title") or "").strip()
+
+
 def resolve_and_download(src_url, work):
     host = urllib.parse.urlparse(src_url).netloc.lower()
     if "voe" in host:
         hls, title = voe_source(src_url)
         return download_hls(hls, work), (title or title_from_url(src_url))
+    if "dailymotion" in host or host == "dai.ly":
+        try:
+            return download_dailymotion(src_url, work)
+        except Exception as e:
+            print("yt-dlp dailymotion failed, trying metadata HLS:",
+                  e, flush=True)
+        hls, title = dailymotion_source(src_url)
+        return (download_hls(hls, work, referer=src_url),
+                title or title_from_url(src_url))
     if src_url.split("?")[0].lower().endswith(".m3u8"):
         return download_hls(src_url, work), title_from_url(src_url)
     return download_direct(src_url, work), title_from_url(src_url)
@@ -3497,7 +3569,10 @@ def main_draft():
         except Exception as e:
             fail("ဒေါင်းလုပ်", e)
     PROG.update(5, "ဒေါင်းလုပ် ပြီးပြီ")
-    _, _, full_dur = ffprobe(video)
+    try:
+        _, _, full_dur = ffprobe(video)
+    except Exception as e:
+        fail("ဒေါင်းလုပ်", e)
     duration = 60.0 if cfg.get("sample") else full_dur
     duration = min(duration, full_dur)
     if ckpt is not None and ckpt.get("duration"):
