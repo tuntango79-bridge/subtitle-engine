@@ -2249,7 +2249,7 @@ def _render_plan(video, cfg):
     `video` may be a local path or an https URL (ffprobe range-reads
     the release asset), so the matrix path never downloads the source
     just to measure it."""
-    sw, sh, _ = ffprobe(video)
+    sw, sh, duration = ffprobe(video)
     sar = probe_sar(video)
     nw = max(2, int(sw * sar) // 2 * 2)
     nh = max(2, sh // 2 * 2)
@@ -2257,15 +2257,31 @@ def _render_plan(video, cfg):
         ch, cw = nh, int(nh * 9 / 16)
     else:
         cw, ch = nw, int(nw * 16 / 9)
+    cw, ch = max(2, cw // 2 * 2), max(2, ch // 2 * 2)
     cx, cy = (nw - cw) // 2, (nh - ch) // 2
-    # Canvas follows the source's REAL size: a small source (VOE's
-    # 405-wide display) gains nothing from a 720-wide canvas — it only
-    # inflates the file. Small source -> FastMM-size 480x854 with a
-    # tight bitrate cap; genuinely HD source -> 720x1280.
-    if nw <= 720:
-        W, H, MAXRATE = 480, 854, "850k"
+    # CLEAR HD, no downscale (user 2026-12-18: blurry output is not
+    # acceptable). The old plan sent every source <=720 wide to a
+    # 480x854 canvas at an 850k cap — a true 720x1280 source lost a
+    # third of its resolution before encoding even started, which is
+    # exactly the blur he saw. Now: 720x1280 always, 1080x1920 when
+    # the cropped source really carries that much detail. A smaller
+    # crop is lanczos-upscaled so burned subtitles/logo stay crisp;
+    # the video detail itself can never exceed the source.
+    if cw >= 1000:
+        W, H = 1080, 1920
     else:
-        W, H, MAXRATE = 720, 1280, "1400k"
+        W, H = 720, 1280
+    # Bitrate: crf 18 is visually near-lossless for these sources;
+    # the maxrate cap only exists to keep the finished file under
+    # Telegram's 2GB send limit, so it is sized from the duration
+    # (1.85GB budget) instead of the old fixed 850k/1400k squeeze.
+    # 44min -> ~5.4Mbps cap, 90min -> ~2.6Mbps, 2.5h -> ~1.5Mbps.
+    if duration and duration > 0:
+        budget_kbps = int(1.85e9 * 8 / duration / 1000) - 160
+    else:
+        budget_kbps = 5000
+    cap_kbps = 8000 if W >= 1080 else 6000
+    MAXRATE = f"{max(1400, min(cap_kbps, budget_kbps))}k"
     base_font = max(14, int(H * float(cfg.get("font_size", 3.2)) / 100))
     colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
     blur = bool(cfg.get("blur_enable", True))
@@ -2274,7 +2290,8 @@ def _render_plan(video, cfg):
     bw = int(W * float(cfg.get("blur_w", 1.0)))
     bh = int(H * float(cfg.get("blur_h", 0.09)))
     band_cy = int(H * float(cfg["sub_y"])) if cfg.get("sub_y") is not None else (by + bh // 2 if blur else int(H * 0.90))
-    return {"W": W, "H": H, "MAXRATE": MAXRATE, "cw": cw, "ch": ch,
+    return {"W": W, "H": H, "MAXRATE": MAXRATE, "CRF": "18",
+            "PRESET": "veryfast", "cw": cw, "ch": ch,
             "cx": cx, "cy": cy, "base_font": base_font,
             "colour": colour, "blur": blur, "bx": bx, "by": by,
             "bw": bw, "bh": bh, "band_cy": band_cy,
@@ -2373,8 +2390,10 @@ def render(video, segs, cfg, duration, cb):
         if audio:
             cmd += ["-map",
                     "[aout]" if abs(vol - 1.0) > 0.001 else "0:a:0",
-                    "-c:a", "aac", "-b:a", "96k"]
-        cmd += ["-c:v", "libx264", "-preset", "superfast", "-crf", "21",
+                    "-c:a", "aac", "-b:a", "128k"]
+        cmd += ["-c:v", "libx264", "-preset", plan.get("PRESET", "veryfast"),
+                "-crf", plan.get("CRF", "18"),
+                "-profile:v", "high", "-level", "4.1",
                 "-maxrate", MAXRATE,
                 "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
                 "-pix_fmt", "yuv420p", str(part)]
@@ -2564,7 +2583,8 @@ def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name):
     return {"part": part, "w0": w0, "w1": w1, "cues": cues,
             "src_url": src_url, "src_name": src_name,
             "plan": {k: plan[k] for k in
-                     ("W", "H", "MAXRATE", "cw", "ch", "cx", "cy",
+                     ("W", "H", "MAXRATE", "CRF", "PRESET",
+                      "cw", "ch", "cx", "cy",
                       "blur", "bx", "by", "bw", "bh", "band_cy",
                       "volume", "logo_x", "logo_y", "blur_r", "audio")},
             "logo": "logo.png" if plan.get("logo_png") else None}
@@ -3947,7 +3967,7 @@ def deliver_video_file(path, cover=None):
 
 def send_preview_clip(out, cfg):
     """After export delivery: cut first preview_minutes (0=off) from
-    the finished output, 480x854 + thumbnail, sendVideo to chat.
+    the finished output, 720x1280 HD + thumbnail, sendVideo to chat.
     Non-fatal: any failure is logged, export stays done."""
     try:
         mins = int(cfg.get("preview_minutes", 5) or 0)
@@ -3959,16 +3979,20 @@ def send_preview_clip(out, cfg):
         secs = mins * 60
         clip = WORK / "preview_clip.mp4"
         thumb = WORK / "preview_thumb.jpg"
-        # keep under cloud Bot API 50MB for any chosen length
-        kbps = max(200, min(800, int(45000 * 8 / secs)))
+        # keep under cloud Bot API 50MB for any chosen length, but at
+        # full 720x1280 HD — the old 480x854/crf28 clip looked blurry
+        # even when the finished film was clear.
+        kbps = max(400, min(3000, int(45000 * 8 / secs) - 128))
         subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out),
              "-t", str(secs),
-             "-vf", "scale=480:854:force_original_aspect_ratio=decrease,"
-                    "pad=480:854:(ow-iw)/2:(oh-ih)/2,setsar=1",
-             "-c:v", "libx264", "-preset", "superfast", "-crf", "28",
+             "-vf", "scale=720:1280:force_original_aspect_ratio=decrease"
+                    ":flags=lanczos,"
+                    "pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+             "-profile:v", "high", "-level", "4.1",
              "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k",
-             "-c:a", "aac", "-b:a", "96k",
+             "-c:a", "aac", "-b:a", "128k",
              "-movflags", "+faststart", str(clip)],
             check=True)
         subprocess.run(
@@ -3981,7 +4005,7 @@ def send_preview_clip(out, cfg):
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
                 data={"chat_id": str(CHAT_ID),
                       "supports_streaming": "true",
-                      "width": "480", "height": "854",
+                      "width": "720", "height": "1280",
                       "duration": str(secs),
                       "caption": f"Preview {mins} မိနစ် ✓"},
                 files={"video": (clip.name, vf, "video/mp4"),
@@ -4080,8 +4104,9 @@ def remap_segs(segs, kept):
 def build_cut_video(src, kept, out_path):
     """Kept segments -> one cut+speed-adjusted video: trim/atrim +
     setpts/atempo per segment, concat. Re-encode (frame-accurate
-    cuts); crf18 superfast keeps quality for the subtitle render
-    pass that follows. Audio pitch preserved via atempo."""
+    cuts); crf16 veryfast keeps quality for the subtitle render
+    pass that follows (double encode must not soften the film).
+    Audio pitch preserved via atempo."""
     audio = has_audio(src)
     fc, labels = [], []
     for i, k in enumerate(kept):
@@ -4100,7 +4125,7 @@ def build_cut_video(src, kept, out_path):
            "-filter_complex", ";".join(fc), "-map", "[vout]"]
     if audio:
         cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "128k"]
-    cmd += ["-c:v", "libx264", "-preset", "superfast", "-crf", "18",
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
             "-pix_fmt", "yuv420p", str(out_path)]
     subprocess.run(cmd, check=True)
     return out_path

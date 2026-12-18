@@ -77,8 +77,14 @@ def build_cmd(man, source, png_dir, out):
     if plan["audio"]:
         cmd += ["-map",
                 "[aout]" if abs(vol - 1.0) > 0.001 else "0:a:0",
-                "-c:a", "aac", "-b:a", "96k"]
-    cmd += ["-c:v", "libx264", "-preset", "superfast", "-crf", "21",
+                "-c:a", "aac", "-b:a", "128k"]
+    # Clear-HD encode, in sync with engine.render(): crf 18 /
+    # veryfast, duration-sized maxrate from the plan. Defaults keep
+    # old bundles (no CRF/PRESET keys) on the new quality too.
+    cmd += ["-c:v", "libx264",
+            "-preset", plan.get("PRESET", "veryfast"),
+            "-crf", plan.get("CRF", "18"),
+            "-profile:v", "high", "-level", "4.1",
             "-maxrate", plan["MAXRATE"],
             "-bufsize", str(int(plan["MAXRATE"][:-1]) * 2) + "k",
             "-pix_fmt", "yuv420p", str(out)]
