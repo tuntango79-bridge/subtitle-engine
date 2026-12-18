@@ -3776,13 +3776,25 @@ def main_draft():
 
 def prepare_cover(entry, out_video, duration):
     """Cover/thumbnail for delivery: user's uploaded image
-    (ticket cover_b64, canvas-downscaled in the app to <=~40KB
-    base64) else a frame at ticket cover_time / 10% duration.
-    Returns cover.jpg path in WORK or None — never fatal."""
+    (ticket cover_page -> Telegraph page holding cover_b64, or a
+    legacy inline cover_b64; canvas-downscaled in the app to
+    <=~40KB base64) else a frame at ticket cover_time / 10%
+    duration. Returns (cover.jpg path in WORK or None,
+    is_user_cover) — never fatal. is_user_cover is True only when
+    the user actually chose the image (upload or cover_time), so
+    delivery does not send an auto frame as a separate Cover
+    photo."""
     import base64 as _b64
     cover = WORK / "cover.jpg"
     try:
         b64 = (entry or {}).get("cover_b64") or ""
+        cover_page = (entry or {}).get("cover_page") or ""
+        if not b64 and cover_page:
+            payload = _telegraph_read_json(cover_page)
+            if isinstance(payload, dict):
+                b64 = payload.get("cover_b64") or ""
+            print("cover: fetched from page", cover_page,
+                  "b64 chars", len(b64), flush=True)
         if b64 and len(b64) <= 200000:
             raw = _b64.b64decode(b64, validate=False)
             if len(raw) > 1000:
@@ -3795,23 +3807,24 @@ def prepare_cover(entry, out_video, duration):
                     check=True, timeout=60)
                 if cover.exists() and cover.stat().st_size > 1000:
                     print("cover: user image", flush=True)
-                    return cover
-        t = float((entry or {}).get("cover_time") or 0) or \
-            max(1.0, (duration or 100) * 0.10)
+                    return cover, True
+        user_time = float((entry or {}).get("cover_time") or 0)
+        t = user_time or max(1.0, (duration or 100) * 0.10)
         subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(t),
              "-i", str(out_video), "-frames:v", "1",
              "-vf", "scale='min(720,iw)':-2", "-q:v", "3",
              str(cover)], check=True, timeout=120)
         if cover.exists() and cover.stat().st_size > 1000:
-            print(f"cover: auto frame at {t:.1f}s", flush=True)
-            return cover
+            print(f"cover: {'user frame' if user_time else 'auto frame'}"
+                  f" at {t:.1f}s", flush=True)
+            return cover, bool(user_time)
     except Exception as e:
         print("cover failed (export continues):", e, flush=True)
-    return None
+    return None, False
 
 
-def deliver_video_file(path, cover=None):
+def deliver_video_file(path, cover=None, cover_is_user=False):
     """Send a finished video to CHAT_ID as ONE Telegram file through
     a LOCAL Bot API server (2 GB limit) instead of the cloud Bot API
     (50 MB). Needs the TG_API_ID / TG_API_HASH secrets and docker on
@@ -3836,8 +3849,14 @@ def deliver_video_file(path, cover=None):
         cmd = ["ffmpeg", "-y", "-loglevel", "error"]
         if not cover:
             cmd += ["-ss", "10"]
+        # Telegram thumbnail rules: JPEG, <200KB, width AND height
+        # <=320. scale=320:-2 on a 9:16 cover gave 320x569, which
+        # Telegram silently ignores — fit inside 320x320 instead
+        # (180x320 for portrait), like the preview clip thumb.
         cmd += ["-i", src_img, "-frames:v", "1",
-                "-vf", "scale=320:-2", str(thumb)]
+                "-vf", "scale=w=320:h=320:"
+                       "force_original_aspect_ratio=decrease",
+                "-q:v", "5", str(thumb)]
         subprocess.run(cmd, check=True, timeout=120)
     except Exception as e:
         print("thumbnail failed:", e, flush=True)
@@ -3931,7 +3950,7 @@ def deliver_video_file(path, cover=None):
             if not res.get("ok"):
                 print("local sendVideo (upload) response:",
                       str(res)[:500], flush=True)
-        if res.get("ok") and cover:
+        if res.get("ok") and cover and cover_is_user:
             try:
                 cp = pathlib.Path(cover).resolve()
                 if cp.parent != path.parent:
@@ -4292,10 +4311,11 @@ def main_render():
                              "pct": 97, "label": "Bot ကို ပို့နေတယ်",
                              "result": video_url})
     PROG.update(97, "Bot ကို ပို့နေတယ်")
-    cover = prepare_cover(entry, out, duration)
+    cover, cover_is_user = prepare_cover(entry, out, duration)
     delivered = False
     try:
-        delivered = deliver_video_file(out, cover=cover)
+        delivered = deliver_video_file(
+            out, cover=cover, cover_is_user=cover_is_user)
     except Exception as e:
         print("local delivery failed:", e, flush=True)
     if delivered:
