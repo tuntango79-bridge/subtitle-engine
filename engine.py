@@ -148,6 +148,19 @@ DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.1, "blur_y": 0.7475,
                "glossary": "", "sample": False}
 
 
+LOGO_GRADIENTS = {
+    "pink-purple": [(255,79,216),(255,138,226),(139,92,246)],
+    "gold": [(255,243,176),(255,210,74),(184,134,11)],
+    "ice": [(255,255,255),(165,243,252),(56,189,248)],
+    "fire": [(253,224,71),(251,146,60),(239,68,68)],
+    "rainbow": [(255,77,109),(255,176,32),(253,224,71),(34,197,94),(56,189,248),(168,85,247)],
+    "sunset": [(250,204,21),(251,146,60),(236,72,153),(124,58,237)],
+    "galaxy": [(103,232,249),(59,130,246),(139,92,246),(236,72,153)],
+    "mint-pink": [(110,231,183),(249,168,212),(236,72,153)],
+    "blue-purple": [(125,211,252),(59,130,246),(139,92,246),(217,70,239)],
+    "gold-rose": [(254,243,199),(245,158,11),(251,113,133)],
+}
+
 def normalize_cfg(cfg):
     """Settings migration + clamps. Old big blur band (h=0.175, the
     former default) shrinks to one subtitle line (h=0.09) keeping
@@ -178,7 +191,7 @@ def normalize_cfg(cfg):
     cfg["logo_enable"] = bool(cfg.get("logo_enable", True))
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(cfg.get("logo_colour") or "")):
         cfg["logo_colour"] = "#ffffff"
-    if cfg.get("logo_style") not in ("pill", "outline", "shadow", "gradient"):
+    if cfg.get("logo_style") not in ("pill", "outline", "shadow", "gradient", *LOGO_GRADIENTS):
         cfg["logo_style"] = "pill"
     cfg["logo_bg"] = cfg.get("logo_bg") is not False
     cfg["logo_text"] = str(cfg.get("logo_text") or "")[:40]
@@ -2141,8 +2154,9 @@ def render_logo_png(cfg, W, H, path):
     text = cfg["logo_text"].strip()
     if not cfg["logo_enable"] or not text:
         return None
-    from PIL import Image, ImageDraw, ImageFont
-    size = max(16, int(H * 0.030))
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
+    glossy = cfg["logo_style"] in LOGO_GRADIENTS
+    size = max(16, int(H * (0.036 if glossy else 0.030)))
     try:
         f_my = ImageFont.truetype(MY_FONT, size,
                                   layout_engine=ImageFont.Layout.RAQM)
@@ -2164,12 +2178,12 @@ def render_logo_png(cfg, W, H, path):
     stroke = max(3, size // 5) if style == "outline" else max(2, size // 8)
     tw = sum((f_la if la else f_my).getlength(x) for x, la in parts)
     pad_x, pad_y = int(size * 0.55), int(size * 0.30)
-    extra = size // 6 if style == "shadow" else 0
+    extra = size // 6 if style == "shadow" else (max(6, size // 3) if glossy else 0)
     w = int(tw + pad_x * 2 + stroke * 2 + extra)
     h = int(size * 1.45 + pad_y * 2 + extra)
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    if cfg["logo_bg"] and style != "gradient":
+    if cfg["logo_bg"] and style != "gradient" and not glossy:
         d.rounded_rectangle([0, 0, w - 1 - extra, h - 1 - extra],
                             radius=(h - extra) // 2, fill=(0, 0, 0, 110))
 
@@ -2184,13 +2198,23 @@ def render_logo_png(cfg, W, H, path):
     if style == "shadow":
         draw_parts(d, extra, extra, (0, 0, 0, 200), stroke, (0, 0, 0, 200))
         draw_parts(d, 0, 0, colour, stroke, (0, 0, 0, 255))
-    elif style == "gradient":
+    elif style == "gradient" or glossy:
         # text-shaped mask (with stroke), filled with a horizontal
         # colour -> pink -> gold gradient, dark outline kept behind
+        if glossy:
+            # coloured glow + dark 3D extrusion behind the letters
+            glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            draw_parts(ImageDraw.Draw(glow), 0, 0,
+                       LOGO_GRADIENTS[style][len(LOGO_GRADIENTS[style])//2] + (255,),
+                       stroke + 3, LOGO_GRADIENTS[style][0] + (255,))
+            img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(max(3, size//6))))
+            d = ImageDraw.Draw(img)
+            for off in range(max(2, size//10), 0, -1):
+                draw_parts(d, off, off, (20, 0, 35, 255), stroke + 1, (20, 0, 35, 255))
         draw_parts(d, 0, 0, (0, 0, 0, 255), stroke + 1, (0, 0, 0, 255))
         mask = Image.new("L", (w, h), 0)
         draw_parts(ImageDraw.Draw(mask), 0, 0, 255, 0, 255)
-        stops = [colour[:3], (255, 122, 217), (255, 210, 74)]
+        stops = LOGO_GRADIENTS[style] if glossy else [colour[:3], (255, 122, 217), (255, 210, 74)]
         grad = Image.new("RGBA", (w, h))
         gd = ImageDraw.Draw(grad)
         for x in range(w):
@@ -2200,6 +2224,17 @@ def render_logo_png(cfg, W, H, path):
                 int(stops[i][c] + (stops[i + 1][c] - stops[i][c]) * f)
                 for c in range(3)) + (255,))
         img.paste(grad, (0, 0), mask)
+        if glossy:
+            # white sheen across the top half of the letters
+            sheen = Image.new("RGBA", (w, h), (255, 255, 255, 0))
+            sd = ImageDraw.Draw(sheen)
+            for yy in range(h):
+                a = int(150 * max(0.0, 1.0 - yy / max(1.0, h * 0.55)))
+                if a:
+                    sd.line([(0, yy), (w, yy)], fill=(255, 255, 255, a))
+            sheen.putalpha(Image.composite(sheen.getchannel("A"),
+                                           Image.new("L", (w, h), 0), mask))
+            img.alpha_composite(sheen)
     else:  # pill / outline
         draw_parts(d, 0, 0, colour, stroke, (0, 0, 0, 255))
     path = pathlib.Path(path)
