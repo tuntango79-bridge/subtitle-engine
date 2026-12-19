@@ -1,5 +1,11 @@
 name: preview5
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: false
+        default: "523aeeeba6"
+        type: string
 jobs:
   preview5:
     runs-on: ubuntu-latest
@@ -7,27 +13,25 @@ jobs:
     steps:
       - name: Install ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-      - name: Download finals, cut 5min, send to bot
+      - name: Cut 5min preview, send to subtitle bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
         run: |
           set -e
-          for id in 1cec5ae3ad 1d7cabf2ae; do
-            echo "== $id =="
-            curl -sL --retry 3 -o "full-$id.mp4" "https://github.com/tuntango79-bridge/subtitle-engine/releases/download/job-$id/output.mp4"
-            ls -la "full-$id.mp4"
-            ffmpeg -y -loglevel error -i "full-$id.mp4" -t 300 \
-              -vf "scale=480:854:force_original_aspect_ratio=decrease,pad=480:854:(ow-iw)/2:(oh-ih)/2,setsar=1" -c:v libx264 -preset veryfast -crf 28 -maxrate 800k -bufsize 1600k \
-              -c:a aac -b:a 96k -movflags +faststart "preview5-$id.mp4"
-            ls -la "preview5-$id.mp4"
-            ffmpeg -y -loglevel error -ss 10 -i "preview5-$id.mp4" -frames:v 1 -vf "scale=180:320" -q:v 5 "thumb-$id.jpg"
-            ls -la "thumb-$id.jpg"
-            curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo" \
-              -F chat_id=6404771660 \
-              -F video=@"preview5-$id.mp4" \
-              -F thumbnail=@"thumb-$id.jpg" \
-              -F caption="Preview ၅ မိနစ် ✓ ($id)" \
-              -F width=480 -F height=854 -F duration=300 -F supports_streaming=true | head -c 500; echo
-            rm -f "full-$id.mp4"
-          done
+          echo "== $JOB_ID =="
+          ffmpeg -y -loglevel error -t 300 -i "https://github.com/tuntango79-bridge/subtitle-engine/releases/download/job-$JOB_ID/output.mp4" \
+            -vf "scale=720:1280:force_original_aspect_ratio=decrease:flags=lanczos,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1" \
+            -c:v libx264 -preset veryfast -crf 20 -profile:v high -level 4.1 -maxrate 1072k -bufsize 2144k \
+            -c:a aac -b:a 128k -movflags +faststart "preview5-$JOB_ID.mp4"
+          ls -la "preview5-$JOB_ID.mp4"
+          ffmpeg -y -loglevel error -ss 10 -i "preview5-$JOB_ID.mp4" -frames:v 1 -vf "scale=180:320" -q:v 5 "thumb-$JOB_ID.jpg"
+          resp=$(curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo" \
+            -F chat_id=6404771660 \
+            -F video=@"preview5-$JOB_ID.mp4" \
+            -F thumbnail=@"thumb-$JOB_ID.jpg" \
+            -F caption="Preview ၅ မိနစ် ✓" \
+            -F width=720 -F height=1280 -F duration=300 -F supports_streaming=true)
+          echo "$resp" | head -c 500; echo
+          echo "$resp" | grep -q '"ok":true' || { echo "sendVideo FAILED"; exit 1; }
           echo DONE
