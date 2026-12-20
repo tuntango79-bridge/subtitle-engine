@@ -138,6 +138,56 @@ EN: Come on, let's go, we're gonna be late.
 MY: လာလာ သွားကြစို့ နောက်ကျတော့မယ်
 - Do NOT use the Myanmar punctuation marks ၊ or ။ anywhere. Separate
   phrases with a space instead. No full stops at the end of lines.
+- PRONOUNS BY CONTEXT — never one fixed formula. For every line,
+  first decide WHO is speaking, WHO they speak to, their ages and
+  relationship, and the emotion (close, angry, respectful, boss,
+  lover, servant, stranger). Then choose:
+  * Male speaking to male — ANY age or situation: friend, boss to
+    boy, boy to boss, lovers, angry, contemptuous, teasing — use
+    မင်း (မင်းက / မင်းကို / မင်းရဲ့ / မင်းတို့). NEVER နင်, NEVER ရှင်.
+    Anger does NOT turn မင်း into နင် between males.
+  * Male speaking respectfully to an older man / elder / sir:
+    ခင်ဗျား, and address him as ဦး when a title fits
+    (ဦး ပြောတာ, ဦးအတွက်). A younger male to an older male he is
+    close to may use အစ်ကို / ဦး by relationship. Respect is shown
+    by ခင်ဗျား/ဦး, never by ရှင် from a male speaker.
+  * Boy/Man speaking to a Girl/Woman: မင်း, NEVER ရှင်. Respectful
+    to an older woman: အမ / မမ / အန်တီ by age and relationship
+    (မမ ပြောတာ), not ရှင်.
+  * Girl/Woman speaking to a Boy/Man: နင် when close, teasing,
+    angry or speaking down (boss woman to boy servant: နင်);
+    ရှင် when softer or polite. NEVER မင်း.
+  * Woman speaking to a woman: နင် when close/angry/speaking down,
+    မင်း or အမ/မမ when polite or to an older woman.
+  * Children speaking to a parent/elder: ဖေဖေ / မေမေ / ဦး, never
+    နင်. Elders speaking down to a boy: မင်း; to a girl: နင်/မင်း
+    by closeness.
+  * Lovers: judge from the scene — male lovers use မင်း with each
+    other even in soft/tender lines; do not soften မင်း into နင်.
+  * If speaker or listener gender/age is truly unclear from the
+    scene and surrounding lines, DROP the pronoun entirely rather
+    than guessing နင်/ရှင်/မင်း.
+  * CONSISTENCY: the same speaker addressing the same person must
+    keep the SAME address form for the whole film — if he calls
+    him ဦး/ခင်ဗျား in one scene, he does not switch to မင်း in the
+    next; if she calls him နင်, she does not alternate နင်/ရှင်/
+    မင်း line by line. Track each speaker->listener pair across
+    the lines you translate and reuse the form already established
+    for that pair. Change the form ONLY when the relationship
+    clearly changes on screen (strangers become lovers, a servant
+    is revealed as family, respect turns to open contempt, a
+    disguise/identity is revealed) — and then keep the new form
+    consistently from that point. Momentary anger or softness
+    alone is not a relationship change.
+  Examples:
+  EN: (male boss, angry, to boy servant) You're just a servant.
+  MY: မင်းက အစေခံ တစ်ယောက်ပဲလေ
+  EN: (woman boss, angry, to boy servant) You're just a servant.
+  MY: နင်က အစေခံ တစ်ယောက်ပဲလေ
+  EN: (boy, respectful, to older man) Yes, sir.
+  MY: ဟုတ်ကဲ့ပါ ခင်ဗျား
+  EN: (boy lover, tender, to male lover) I need you to stay.
+  MY: မင်း ငါ့အနားမှာ ရှိနေပေးဖို့ လိုအပ်တယ်
 '''
 
 DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.1, "blur_y": 0.7475,
@@ -1626,6 +1676,11 @@ def gemini_translate(lines, system_text, ckpt_rel=None):
                                for k, v in done.items()}})
     if any(v is None or not str(v).strip() for v in out):
         raise RuntimeError("Gemini returned a wrong line count")
+    flagged = sum(1 for v in out if _pronoun_flagged(v))
+    if flagged:
+        print(f"pronoun post-check (text path, no video to judge): "
+              f"{flagged} lines use နင်/ရှင် — kept as translated, "
+              f"SYSTEM6 context rules applied", flush=True)
     return out
 
 
@@ -1646,13 +1701,24 @@ the clip. Use faces, who is speaking to whom, emotion and the
 situation to choose meaning, slang and pronouns. Speak like real
 Myanmar people actually talk to each other — natural, spoken, never
 bookish or AI-sounding.
-Pronoun rules by speaker -> listener:
-- Girl/Woman speaking to a Boy/Man: use နင် or ရှင် (နင် when close,
-  teasing or angry; ရှင် when softer/polite). NEVER မင်း.
-- Boy/Man speaking to a Girl/Woman: use မင်း. NEVER ရှင်.
-- Boy speaking to an older Man: use ခင်ဗျား (respectful). Boy to a
-  same-age/younger male friend: မင်း.
-- If the speaker or listener is unclear, drop the pronoun entirely.
+Pronouns: judge from the VIDEO, not a fixed formula. For each line
+look at who is on screen speaking, who they face, ages, relationship
+(boss/servant, lovers, family, strangers) and emotion, then apply
+the PRONOUNS BY CONTEXT rules in the main instructions. In short:
+male -> male is ALWAYS မင်း (boss, lover, angry, contemptuous —
+never နင်, never ရှင်); respectful male -> older man is ခင်ဗျား/ဦး;
+boy -> girl/woman is မင်း (older woman: အမ/မမ), never ရှင်;
+girl/woman -> boy/man is နင် (close/angry/speaking down) or ရှင်
+(softer/polite), never မင်း; woman -> woman is နင် or မင်း/အမ by
+closeness and age; children -> parent/elder is ဖေဖေ/မေမေ/ဦး.
+If you cannot tell speaker/listener from the clip, drop the
+pronoun entirely — do not guess နင်. CONSISTENCY: the same
+speaker addressing the same person keeps the SAME address form
+through the whole clip and film (not ဦး in one line and မင်း in
+the next, not alternating နင်/ရှင်). Change it only when the
+relationship clearly changes on screen (strangers become lovers,
+identity revealed, respect becomes open contempt), then keep the
+new form consistently.
 Song lyrics, background singing, or lines where nobody is actually
 speaking (music, moaning, breathing, noise): return exactly "—" for
 that number instead of a translation.
@@ -1763,6 +1829,87 @@ def _text_fallback_lines(model, lines, system_text, start_ki, limiter):
     return out
 
 
+_PRONOUN_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:နင်|နင့်|နင့်|ရှင်|ရှင့်|ရှင့်)(?:က|ကို|ရဲ့|တို့|နဲ့|ပဲ|အခန်း|အတွက်|\s|$)")
+
+
+def _pronoun_flagged(my):
+    """True when a Burmese line uses နင်/ရှင် forms that are only
+    correct for a female speaker (or woman->woman). False positives
+    (အလုပ်ရှင်, ရှင်းပြ) are excluded by requiring a word boundary."""
+    return bool(_PRONOUN_FLAG_RE.search(" " + str(my or "")))
+
+
+def _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs, out,
+                          system_text, b64, start_ki, limiter):
+    """Post-check: re-ask the model, WITH the same clip, to verify
+    every နင်/ရှင် line's speaker/listener and repair wrong
+    pronouns (male->male must be မင်း, respectful older man
+    ခင်ဗျား/ဦး, boy->woman မင်း/မမ). Lines the model confirms as
+    female-speaker keep နင်/ရှင်. Any failure keeps the original
+    translation — cues are never dropped by the review."""
+    flagged = [j for j, i in enumerate(idxs)
+               if out.get(i) and _pronoun_flagged(out[i])]
+    if not flagged:
+        return out
+    print(f"video chunk {chunk_no}: pronoun post-check "
+          f"{len(flagged)} lines", flush=True)
+    numbered = "\n".join(
+        f"{n + 1}. [{float(cues[idxs[j]]['start']) - chunk['t0']:.0f}s] "
+        f"EN: {cues[idxs[j]]['text']}\n   MY: {out[idxs[j]]}"
+        for n, j in enumerate(flagged))
+    user = ("Watch the clip. Each numbered line below has a Burmese "
+            "translation using နင် or ရှင်. For EACH line, look at "
+            "who is speaking and who they speak to in the clip "
+            "(gender, age, relationship, emotion) and check the "
+            "pronoun by the PRONOUNS BY CONTEXT rules: male->male "
+            "must be မင်း (never နင်/ရှင်, even angry/boss/lover); "
+            "respectful to older man ခင်ဗျား/ဦး; boy->woman "
+            "မင်း/မမ; girl/woman->boy နင်/ရှင် is correct; "
+            "woman->woman နင် may be correct. CONSISTENCY: the "
+            "same speaker addressing the same person must keep "
+            "the same address form throughout (not ဦး then မင်း, "
+            "not alternating နင်/ရှင်) unless the relationship "
+            "clearly changes on screen. Return the SAME "
+            "numbers, one Burmese line each: the corrected line if "
+            "the pronoun was wrong (change ONLY the pronoun/address "
+            "words, keep the rest), or the original line unchanged "
+            "if it was already correct. Output ONLY the numbered "
+            "Burmese lines.\n\n" + numbered)
+    body = {"system_instruction":
+            {"parts": [{"text": system_text + VIDEO_RULES}]},
+            "contents": [{"parts": [
+                {"inlineData": {"mimeType": "video/mp4",
+                                "data": b64}},
+                {"text": user}]}],
+            "generationConfig": {"temperature": 0.2,
+                                 "maxOutputTokens": 64000}}
+    try:
+        limiter.acquire(start_ki)
+        d = _gemini_call(model, body, start_ki)
+        text, refusal = _gemini_text_of(d)
+        if refusal:
+            print(f"video chunk {chunk_no}: pronoun review "
+                  f"refused ({refusal}), keeping originals",
+                  flush=True)
+            return out
+        got = _parse_numbered(text)
+        fixed = 0
+        for n, j in enumerate(flagged):
+            v = got.get(n + 1)
+            if v and str(v).strip() and \
+                    str(v).strip() not in ("—", "-", "–"):
+                if str(v).strip() != out[idxs[j]]:
+                    fixed += 1
+                out[idxs[j]] = str(v).strip()
+        print(f"video chunk {chunk_no}: pronoun post-check "
+              f"repaired {fixed}/{len(flagged)} lines", flush=True)
+    except Exception as e:
+        print(f"video chunk {chunk_no}: pronoun review failed "
+              f"({e}), keeping originals", flush=True)
+    return out
+
+
 def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
                            video, start_ki, limiter, extract_sem):
     """One video chunk -> {global cue idx: my} ('' = song/no
@@ -1838,6 +1985,9 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
             start_ki, limiter)
         for k, j in enumerate(missing):
             out[idxs[j]] = local[k]
+    out = _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs,
+                                out, system_text, b64, start_ki,
+                                limiter)
     return out
 
 
