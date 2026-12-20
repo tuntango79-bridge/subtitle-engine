@@ -3502,6 +3502,140 @@ def _silence_gate(segs, speech):
     return kept, dropped
 
 
+SILERO_VAD_URL = ("https://github.com/snakers4/silero-vad/raw/master/"
+                  "src/silero_vad/data/silero_vad.onnx")
+
+
+def _vad_speech_intervals(video):
+    """Speech intervals from Silero VAD (ONNX, 16kHz, 512-sample
+    windows, prob>=0.5). Unlike the -40dB silence gate this
+    detects SPEECH, not energy: music/moaning/breathing/song
+    beds that never go silent still yield no-speech spans.
+    Model (~2.2MB) downloaded once per run to WORK (or
+    $SILERO_VAD_MODEL). Returns (speech, weak): speech =
+    prob>=0.5 intervals for onset snapping; weak = prob>=0.2
+    intervals for the drop gate, so whispered/quiet real lines
+    (measured prob ~0.23-0.27 over music) are never dropped.
+    Returns ([], []) on ANY failure so callers keep cues /
+    fall back to the silence gate. SKIP_VAD=1 disables."""
+    if os.environ.get("SKIP_VAD"):
+        return [], []
+    try:
+        import numpy as np
+        import onnxruntime as ort
+        model = os.environ.get("SILERO_VAD_MODEL") or str(
+            WORK / "silero_vad.onnx")
+        if not pathlib.Path(model).exists():
+            r = requests.get(SILERO_VAD_URL, timeout=120)
+            r.raise_for_status()
+            pathlib.Path(model).write_bytes(r.content)
+        wav = WORK / "vad_16k.wav"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vn",
+             "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+             str(wav)], check=True, timeout=900)
+        raw = wav.read_bytes()
+        # minimal WAV parse: find data chunk (ffmpeg pcm_s16le)
+        i = raw.find(b"data")
+        if i < 0:
+            return [], []
+        audio = np.frombuffer(raw[i + 8:], dtype=np.int16)
+        audio = audio.astype(np.float32) / 32768.0
+        sess = ort.InferenceSession(
+            model, providers=["CPUExecutionProvider"])
+        state = np.zeros((2, 1, 128), dtype=np.float32)
+        sr = np.array(16000, dtype=np.int64)
+        win, ctx = 512, 64  # v5 model: 64-sample context prefix
+        context = np.zeros(ctx, dtype=np.float32)
+        probs = []
+        for j in range(0, len(audio) - win + 1, win):
+            chunk = np.concatenate(
+                [context, audio[j:j + win]]).reshape(1, win + ctx)
+            out, state = sess.run(
+                None, {"input": chunk, "state": state, "sr": sr})
+            probs.append(float(out[0][0]))
+            context = audio[j + win - ctx:j + win]
+        # prob runs -> intervals; bridge gaps <0.3s (within a
+        # sentence), drop blips <0.1s, pad each side so quiet
+        # onsets/tails are not gated out.
+        step = win / 16000.0
+
+        def intervals(thr, pad, min_dur=0.1):
+            ivs, start = [], None
+            for k, p in enumerate(probs):
+                if p >= thr and start is None:
+                    start = k * step
+                elif p < thr and start is not None:
+                    ivs.append([start, k * step])
+                    start = None
+            if start is not None:
+                ivs.append([start, len(probs) * step])
+            merged = []
+            for a, b in ivs:
+                if merged and a - merged[-1][1] < 0.3:
+                    merged[-1][1] = b
+                else:
+                    merged.append([a, b])
+            return [(max(0.0, a - pad), b + pad)
+                    for a, b in merged if b - a >= min_dur]
+
+        return intervals(0.5, 0.1), intervals(0.2, 0.15, 0.03)
+    except Exception as e:
+        print("silero vad skipped:", e, flush=True)
+        return [], []
+
+
+def _vad_snap_gate(segs, speech, weak=None, window=0.3, offset=0.19):
+    """Snap cue starts to the nearest real speech onset and drop
+    cues with NO VAD speech at all.
+
+    Snap: if a speech onset (+the tuned 0.19s perceptual offset
+    the aligner already applies) lies within +/-window of the
+    cue start, move start there. Accurate Scicom starts barely
+    move; mapping errors (latched onto a repeated word, chunk
+    boundary drift) get pulled back to real speech. Never snap
+    past the cue's own end-0.2 or before the previous kept
+    cue's end+0.05.
+
+    Drop: cue overlapping zero WEAK (prob>=0.2) speech = words
+    where nobody speaks (ASR hallucination over music/moaning/
+    song) — the failure the -40dB silence gate cannot catch on
+    film audio. The weak tier keeps whispered real lines.
+    Returns (segs, snapped, dropped). No speech data ->
+    unchanged."""
+    if not speech:
+        return segs, 0, 0
+    gate = weak or speech
+    onsets = [a + 0.1 for a, _b in speech]  # undo the 0.1 pad
+    segs = sorted(segs, key=lambda s: s["start"])
+    kept, snapped, dropped = [], 0, 0
+    j = 0
+    for s in segs:
+        while j < len(gate) and gate[j][1] < s["start"]:
+            j += 1
+        overlap, k = 0.0, j
+        while k < len(gate) and gate[k][0] < s["end"]:
+            overlap += max(0.0, min(s["end"], gate[k][1])
+                           - max(s["start"], gate[k][0]))
+            k += 1
+        if overlap <= 0.02:
+            dropped += 1
+            continue
+        s = dict(s)
+        best = min(onsets, key=lambda o: abs(o + offset - s["start"]),
+                   default=None)
+        if best is not None:
+            target = best + offset
+            lo = (kept[-1]["end"] + 0.05) if kept else 0.0
+            if (abs(target - s["start"]) > 0.05
+                    and abs(target - s["start"]) <= window
+                    and lo <= target <= s["end"] - 0.2):
+                s["start"] = round(target, 3)
+                snapped += 1
+        kept.append(s)
+    return kept, snapped, dropped
+
+
 def _clean_segs(segs, fix_timing=False):
     """Final cue hygiene: sort by start, drop exact duplicates,
     cap overlaps/duration, drop cues squeezed to nothing.
@@ -4132,14 +4266,29 @@ def main_draft():
         # (idempotent after alignment: already <=7 MY words).
         # fix_timing: merge fragments + readable minimum duration.
         segs = _clean_segs(_split_long_segs(segs), fix_timing=True)
-        # Silence gate: drop cues lying entirely in true silence
-        # (ASR hallucination over music/noise). Conservative
-        # -40dB; any audio energy keeps the cue.
+        # Silero VAD: snap starts to real speech onsets, drop
+        # cues with no speech at all (hallucination over
+        # music/moaning/song). Falls back to the -40dB silence
+        # gate when VAD is unavailable; either way a failure
+        # keeps every cue.
         if video and pathlib.Path(video).exists():
-            segs, dropped = _silence_gate(segs, _speech_intervals(video))
-            if dropped:
-                print(f"silence gate: dropped {dropped} cues in "
-                      f"silence", flush=True)
+            speech, weak = _vad_speech_intervals(video)
+            if speech:
+                segs, snapped, dropped = _vad_snap_gate(
+                    segs, speech, weak)
+                segs = _cap_overlaps(_enforce_min_duration(segs))
+                segs = _cap_overlaps(segs)
+                segs = [s for s in segs
+                        if s["end"] > s["start"] + 0.05]
+                print(f"vad: {len(speech)} speech intervals, "
+                      f"snapped {snapped} starts, dropped "
+                      f"{dropped} no-speech cues", flush=True)
+            else:
+                segs, dropped = _silence_gate(
+                    segs, _speech_intervals(video))
+                if dropped:
+                    print(f"silence gate: dropped {dropped} cues "
+                          f"in silence", flush=True)
         # Checkpoint final segs BEFORE preview/upload: a late
         # failure (preview crash) must resume here, not redo
         # ASR+translation+alignment.

@@ -2,5 +2,6 @@ requests
 faster-whisper
 Pillow
 rapidocr-onnxruntime
+onnxruntime
 numpy
 yt-dlp[default,curl-cffi]
