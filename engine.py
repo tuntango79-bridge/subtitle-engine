@@ -164,17 +164,36 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
     by closeness.
   * Lovers: judge from the scene — male lovers use မင်း with each
     other even in soft/tender lines; do not soften မင်း into နင်.
-  * TRUE IDENTITY over current form: an animal, puppy, child form,
-    disguise, possessed/swapped body or other temporary shape may
-    actually BE a story character (e.g. the puppy who later becomes
-    the human male lead / seme). Judge the character's true identity
-    in the whole story from the video and dialogue, NOT only the
-    form visible in this line. Address that character by their true
-    identity from the start: a male character in puppy/animal form
-    is still male -> male = မင်း (မင်းကို / မင်းရဲ့), NEVER နင် as if
-    talking down to a pet. The same applies in reverse for a female
-    character in another form. Keep the same address before and
-    after the transformation/reveal — the person is the same.
+  * SECRET IDENTITY — address follows the SPEAKER'S KNOWLEDGE at
+    that moment, not the audience's knowledge and not a fixed
+    formula. An animal/puppy/child form, a disguise (e.g. the uke
+    dressed/living as a girl), a swapped body or a hidden identity
+    may really BE a story character (the puppy who becomes the
+    human male lead/seme; the "girl" who is really a boy). For
+    each line ask: does THIS speaker, at THIS point in the story,
+    know the truth?
+    - Speaker KNOWS the truth (was told, saw the transformation,
+      knows the secret): address the TRUE identity. A male
+      character in puppy/animal form is male -> male = မင်း
+      (မင်းကို / မင်းရဲ့), never နင် as a pet; a boy known to be
+      a boy is addressed as a boy.
+    - Speaker does NOT know yet (secret not revealed to them):
+      address the PERCEIVED form — who the speaker believes they
+      are talking to. A puppy believed to be just a pet may be
+      spoken to affectionately as a pet (နင်/ခွေးလေး); a uke
+      believed to be a girl is addressed as a girl. Do NOT use
+      the true-identity address early just because the audience
+      or the translator knows — that spoils the secret and is
+      unnatural for that speaker.
+    - REVEAL: from the scene where the speaker learns the truth,
+      switch to the true-identity address and keep it
+      consistently after that. The switch point is when the
+      SPEAKER learns, which may be later than when the audience
+      learns. If the speaker only suspects, follow their on-screen
+      reaction/dialogue.
+    - Different speakers may correctly use DIFFERENT forms for
+      the same listener at the same time if only some of them
+      know the secret. That is not inconsistency.
   * If speaker or listener gender/age is truly unclear from the
     scene and surrounding lines, DROP the pronoun entirely rather
     than guessing နင်/ရှင်/မင်း.
@@ -187,7 +206,8 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
     for that pair. Change the form ONLY when the relationship
     clearly changes on screen (strangers become lovers, a servant
     is revealed as family, respect turns to open contempt, a
-    disguise/identity is revealed) — and then keep the new form
+    disguise/identity is revealed TO THAT SPEAKER) — and then keep
+    the new form
     consistently from that point. Momentary anger or softness
     alone is not a relationship change.
   Examples:
@@ -199,9 +219,12 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
   MY: ဟုတ်ကဲ့ပါ ခင်ဗျား
   EN: (boy lover, tender, to male lover) I need you to stay.
   MY: မင်း ငါ့အနားမှာ ရှိနေပေးဖို့ လိုအပ်တယ်
-  EN: (boy, to the puppy who is really the male lead) I'll take
-  you home with me.
+  EN: (boy who KNOWS the puppy is really the male lead) I'll
+  take you home with me.
   MY: မင်းကို ငါ့အိမ် ခေါ်သွားမယ်နော်
+  EN: (boy who does NOT know yet, thinks it is just a puppy)
+  I'll take you home with me.
+  MY: နင့်ကို ငါ့အိမ် ခေါ်သွားမယ်နော် ခွေးလေး
 '''
 
 DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.1, "blur_y": 0.7475,
@@ -1725,12 +1748,18 @@ boy -> girl/woman is မင်း (older woman: အမ/မမ), never ရှင�
 girl/woman -> boy/man is နင် (close/angry/speaking down) or ရှင်
 (softer/polite), never မင်း; woman -> woman is နင် or မင်း/အမ by
 closeness and age; children -> parent/elder is ဖေဖေ/မေမေ/ဦး.
-TRUE IDENTITY over current form: a puppy/animal/child form or
-disguise may actually BE a story character (e.g. the puppy who
-becomes the human male lead/seme). Judge who they really are in
-the story, not only the form in this clip: a male character in
-puppy form is still addressed မင်း (မင်းကို), never နင် as a pet,
-and the address stays the same before and after he becomes human.
+SECRET IDENTITY: address follows the SPEAKER'S KNOWLEDGE at that
+moment. A puppy/animal form or disguise (uke living as a girl) may
+really be a story character (puppy who becomes the human male
+lead/seme; "girl" who is really a boy). If this speaker KNOWS the
+truth, address the true identity (male in puppy form = မင်း,
+never နင် as a pet). If this speaker does NOT know yet, address
+the perceived form (pet-like နင်/ခွေးလေး for a puppy believed to
+be just a pet; as a girl for a uke believed to be a girl) — do
+not spoil the secret with true-identity address before the reveal
+TO THAT SPEAKER. After the speaker learns, switch and keep the
+new form consistently. Speakers who know and speakers who don't
+may correctly use different forms for the same listener.
 If you cannot tell speaker/listener from the clip, drop the
 pronoun entirely — do not guess နင်. CONSISTENCY: the same
 speaker addressing the same person keeps the SAME address form
@@ -1886,11 +1915,19 @@ def _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs, out,
             "must be မင်း (never နင်/ရှင်, even angry/boss/lover); "
             "respectful to older man ခင်ဗျား/ဦး; boy->woman "
             "မင်း/မမ; girl/woman->boy နင်/ရှင် is correct; "
-            "woman->woman နင် may be correct. TRUE IDENTITY: a "
-            "puppy/animal/child form may be a real story character "
-            "(e.g. the puppy who becomes the human male lead) — "
-            "address him as that male character မင်း (မင်းကို), "
-            "never နင် as a pet, same before/after transformation. "
+            "woman->woman နင် may be correct. SECRET IDENTITY: "
+            "address follows the SPEAKER'S KNOWLEDGE at that "
+            "moment. A puppy/animal form or disguise (uke living "
+            "as a girl) may be a real story character (puppy who "
+            "becomes the human male lead; 'girl' who is really a "
+            "boy). If the speaker KNOWS, address the true identity "
+            "(male in puppy form = မင်း, never နင် as a pet). If "
+            "the speaker does NOT know yet, the perceived-form "
+            "address is CORRECT (pet-like နင် for a puppy believed "
+            "to be just a pet; as a girl for a uke believed to be "
+            "a girl) — do not 'fix' it to the true identity before "
+            "the reveal to that speaker. After the speaker learns, "
+            "switch and keep the new form. "
             "CONSISTENCY: the "
             "same speaker addressing the same person must keep "
             "the same address form throughout (not ဦး then မင်း, "
