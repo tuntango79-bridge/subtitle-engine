@@ -164,6 +164,17 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
     by closeness.
   * Lovers: judge from the scene — male lovers use မင်း with each
     other even in soft/tender lines; do not soften မင်း into နင်.
+  * TRUE IDENTITY over current form: an animal, puppy, child form,
+    disguise, possessed/swapped body or other temporary shape may
+    actually BE a story character (e.g. the puppy who later becomes
+    the human male lead / seme). Judge the character's true identity
+    in the whole story from the video and dialogue, NOT only the
+    form visible in this line. Address that character by their true
+    identity from the start: a male character in puppy/animal form
+    is still male -> male = မင်း (မင်းကို / မင်းရဲ့), NEVER နင် as if
+    talking down to a pet. The same applies in reverse for a female
+    character in another form. Keep the same address before and
+    after the transformation/reveal — the person is the same.
   * If speaker or listener gender/age is truly unclear from the
     scene and surrounding lines, DROP the pronoun entirely rather
     than guessing နင်/ရှင်/မင်း.
@@ -188,6 +199,9 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
   MY: ဟုတ်ကဲ့ပါ ခင်ဗျား
   EN: (boy lover, tender, to male lover) I need you to stay.
   MY: မင်း ငါ့အနားမှာ ရှိနေပေးဖို့ လိုအပ်တယ်
+  EN: (boy, to the puppy who is really the male lead) I'll take
+  you home with me.
+  MY: မင်းကို ငါ့အိမ် ခေါ်သွားမယ်နော်
 '''
 
 DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.1, "blur_y": 0.7475,
@@ -1711,6 +1725,12 @@ boy -> girl/woman is မင်း (older woman: အမ/မမ), never ရှင�
 girl/woman -> boy/man is နင် (close/angry/speaking down) or ရှင်
 (softer/polite), never မင်း; woman -> woman is နင် or မင်း/အမ by
 closeness and age; children -> parent/elder is ဖေဖေ/မေမေ/ဦး.
+TRUE IDENTITY over current form: a puppy/animal/child form or
+disguise may actually BE a story character (e.g. the puppy who
+becomes the human male lead/seme). Judge who they really are in
+the story, not only the form in this clip: a male character in
+puppy form is still addressed မင်း (မင်းကို), never နင် as a pet,
+and the address stays the same before and after he becomes human.
 If you cannot tell speaker/listener from the clip, drop the
 pronoun entirely — do not guess နင်. CONSISTENCY: the same
 speaker addressing the same person keeps the SAME address form
@@ -1866,7 +1886,12 @@ def _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs, out,
             "must be မင်း (never နင်/ရှင်, even angry/boss/lover); "
             "respectful to older man ခင်ဗျား/ဦး; boy->woman "
             "မင်း/မမ; girl/woman->boy နင်/ရှင် is correct; "
-            "woman->woman နင် may be correct. CONSISTENCY: the "
+            "woman->woman နင် may be correct. TRUE IDENTITY: a "
+            "puppy/animal/child form may be a real story character "
+            "(e.g. the puppy who becomes the human male lead) — "
+            "address him as that male character မင်း (မင်းကို), "
+            "never နင် as a pet, same before/after transformation. "
+            "CONSISTENCY: the "
             "same speaker addressing the same person must keep "
             "the same address form throughout (not ဦး then မင်း, "
             "not alternating နင်/ရှင်) unless the relationship "
