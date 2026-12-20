@@ -3904,11 +3904,11 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
         # died later (preview crash 2026-12-15 job 8f912a1962).
         # If align_input matches these segs and every chunk result
         # is on the release, reuse — never redo 25min of alignment.
-        prev_inp = _ckpt_download(rel, "align_input.json")
+        prev_inp = _ckpt_download(rel, "align_input.json"); resume_match = False
         if prev_inp and prev_inp.get("segs") == [
                 {"start": x["start"], "end": x["end"], "en": x["en"]}
                 for x in segs]:
-            pnch = int(prev_inp.get("nch") or nch)
+            pnch = int(prev_inp.get("nch") or nch); resume_match = True; nch = pnch
             assets = {a["name"]: a for a in list_assets(rel)}
             if all(f"align_words_{i}.json" in assets
                    for i in range(pnch)):
@@ -3926,9 +3926,16 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
         # pre-uploaded align_audio.ogg — same job = same film, and
         # re-encoding/re-uploading it here serially delays dispatch)
         existing = {a["name"]: a for a in list_assets(rel)}
-        for a in existing.values():
-            if a["name"].startswith("align_words_"):
-                delete_asset(a["id"])
+        if resume_match:
+            kept = [a["name"] for a in existing.values()
+                    if a["name"].startswith("align_words_")]
+            print(f"align matrix: resume match - keeping "
+                  f"{len(kept)}/{nch} existing align_words",
+                  flush=True)
+        else:
+            for a in existing.values():
+                if a["name"].startswith("align_words_"):
+                    delete_asset(a["id"])
         # Alignment only needs the voice: upload 32k mono opus
         # (~8.5 MB for 35 min, ~36 MB for 2.5 h) instead of the full
         # source.mp4 (285 MB for 35 min) that every one of the 24
@@ -4000,7 +4007,15 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
                        "en": s["en"]} for s in segs]},
             ensure_ascii=False), encoding="utf-8")
         upload_asset(rel, inp, "application/json")
-        if not _align_dispatch(range(nch)):
+        todo = list(range(nch))
+        if resume_match:
+            have = {a["name"] for a in list_assets(rel)}
+            todo = [i for i in range(nch)
+                    if f"align_words_{i}.json" not in have]
+            print(f"align matrix: resume todo {todo} "
+                  f"({nch - len(todo)}/{nch} already done)",
+                  flush=True)
+        if todo and not _align_dispatch(todo):
             return None
         want = {f"align_words_{i}.json" for i in range(nch)}
         deadline = time.time() + timeout_s
