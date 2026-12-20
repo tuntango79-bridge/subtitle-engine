@@ -62,7 +62,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: scicom-parakeet-v2
+          key: scicom-v2
           restore-keys: |
             scicom-
       - name: Run subtitle engine
