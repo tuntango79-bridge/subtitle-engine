@@ -5,3 +5,4 @@ rapidocr-onnxruntime
 onnxruntime
 numpy
 yt-dlp[default,curl-cffi]
+onnx-asr[cpu,hub]
