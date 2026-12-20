@@ -1478,13 +1478,14 @@ _GEMINI_KEYS = []
 if os.environ.get("GEMINI_API_KEYS"):
     _GEMINI_KEYS = [k.strip() for k in
                     os.environ["GEMINI_API_KEYS"].split(",") if k.strip()]
-else:
-    _GEMINI_KEYS = [os.environ.get("GEMINI_API_KEY", "")]
-    i = 2
-    while os.environ.get(f"GEMINI_API_KEY_{i}"):
-        _GEMINI_KEYS.append(os.environ[f"GEMINI_API_KEY_{i}"])
-        i += 1
-_GEMINI_KEYS = [k for k in _GEMINI_KEYS if k]
+# Numbered keys (GEMINI_API_KEY, _2, _3, _4, ...) are always appended
+# (deduped), so a new project key works even if GEMINI_API_KEYS is set.
+# Scan a fixed range so a missing slot never hides later keys.
+for _name in ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}"
+                                   for i in range(2, 9)]:
+    _k = os.environ.get(_name, "").strip()
+    if _k and _k not in _GEMINI_KEYS:
+        _GEMINI_KEYS.append(_k)
 
 
 def _gemini_post_once(model, body, key):
