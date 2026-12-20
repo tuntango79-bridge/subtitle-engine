@@ -1469,6 +1469,46 @@ def transcribe(wav, duration, cb, ckpt_rel=None, prompt="",
 # to Gemini IN the existing video-translation request (no extra
 # quota) as judge: it watches the clip, confirms ADD/DROP/TIME.
 # Any Parakeet failure -> no candidates, draft proceeds as before.
+#
+# DIALOGUE-LOSS GUARDS (2026-12-20): a missing real line is far
+# worse than one extra fragment, so DROP is deliberately hard:
+# at most 2 drops per chunk and max(3, 1% of cues) per film; a
+# judge that asks for more is treated as unreliable and ALL its
+# drops are discarded (every cue kept). Every accepted drop is
+# logged with time + text so losses are auditable in run logs.
+JUDGE_MAX_DROPS_PER_CHUNK = 2
+JUDGE_MAX_EXTRA_CANDIDATES_PER_CHUNK = 4
+
+
+def _judge_drop_cap(n_cues):
+    return max(3, int(round(0.01 * max(0, n_cues))))
+
+
+def _limit_judge_drops(drops, cues, context, log=True):
+    """Circuit breaker: dedupe drops; if they exceed the film cap
+    the judge is misfiring, so keep EVERY cue (return []). Logs
+    each accepted drop (time + EN text) and any rejection."""
+    uniq = []
+    for d in drops or []:
+        try:
+            d = int(d)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= d < len(cues) and d not in uniq:
+            uniq.append(d)
+    cap = _judge_drop_cap(len(cues))
+    if len(uniq) > cap:
+        print(f"judge drops REJECTED ({context}): {len(uniq)} drops "
+              f"exceeds cap {cap} for {len(cues)} cues — keeping "
+              f"all cues", flush=True)
+        return []
+    for d in uniq if log else []:
+        c = cues[d]
+        print(f"judge DROP accepted ({context}): cue {d} "
+              f"[{float(c['start']):.1f}s] {c['text']!r}", flush=True)
+    return uniq
+
+
 def _parakeet_words(wav, duration, speech=None):
     """[{word,start,end}] from Parakeet, or [] on any failure.
     Audio is recognised in <=25s VAD-grouped segments (model max
@@ -1605,15 +1645,35 @@ def _asr_candidates(cues, pk_words, weak=None):
     pk_pool = [(_norm_word(w["word"]), w["start"], w["end"])
                for w in pk_words]
     extra = []
-    for ci, c in enumerate(cues):
-        ws = [w for w in (_norm_word(x)
-                          for x in str(c["text"]).split()) if w]
-        if not ws:
-            continue
-        hits = sum(1 for w in ws
-                   if matched(w, float(c["start"]),
-                              float(c["end"]), pk_pool))
-        if hits / len(ws) < 0.3:
+    # Coverage guard: if Parakeet heard far fewer words than
+    # Whisper transcribed, it failed on much of the film (quiet /
+    # shouted / music-heavy dialogue) — its silence proves
+    # nothing, so offer NO extra candidates at all.
+    cue_word_total = len(cue_words)
+    if cue_word_total and len(pk_words) < 0.3 * cue_word_total:
+        print(f"asr cross-check: parakeet coverage low "
+              f"({len(pk_words)} vs {cue_word_total} cue words) — "
+              f"no extra-line candidates, cues kept", flush=True)
+    else:
+        for ci, c in enumerate(cues):
+            ws = [w for w in (_norm_word(x)
+                              for x in str(c["text"]).split()) if w]
+            if not ws or len(ws) > 8:
+                continue  # long cues are dialogue, never drop fodder
+            hits = sum(1 for w in ws
+                       if matched(w, float(c["start"]),
+                                  float(c["end"]), pk_pool))
+            if hits / len(ws) >= 0.3:
+                continue
+            if weak:
+                # Real speech under the cue (even weak/whispered)
+                # protects it: Parakeet missing a quiet line must
+                # not turn that line into a drop candidate.
+                t0, t1 = float(c["start"]), float(c["end"])
+                ov = sum(max(0.0, min(t1, b) - max(t0, a))
+                         for a, b in weak if b > t0 and a < t1)
+                if ov >= 0.15:
+                    continue
             extra.append(ci)
     print(f"asr cross-check: {len(missing)} missing-line and "
           f"{len(extra)} extra-line candidates", flush=True)
@@ -2196,9 +2256,18 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
     def whole_text_fallback(why):
         print(f"video chunk {chunk_no}: {why} — text-only fallback "
               f"for {len(lines)} lines", flush=True)
-        local = _text_fallback_lines(model, lines, system_text,
-                                     start_ki, limiter)
-        return {idxs[j]: v for j, v in local.items()}
+        try:
+            local = _text_fallback_lines(model, lines, system_text,
+                                         start_ki, limiter)
+            return {idxs[j]: v for j, v in local.items()}
+        except Exception as e:
+            # Never lose a chunk's dialogue to a fallback failure:
+            # keep every cue (EN text) so timing/presence survive.
+            print(f"video chunk {chunk_no}: text fallback ALSO "
+                  f"failed ({e}) — keeping {len(lines)} cues "
+                  f"untranslated rather than dropping them",
+                  flush=True)
+            return {idxs[j]: lines[j] for j in range(len(lines))}
 
     clip = WORK / f"vclip_{chunk_no}.mp4"
     try:
@@ -2222,7 +2291,8 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
     miss = [m for m in cand.get("missing", [])
             if chunk["t0"] - 2 <= m["start"] <= chunk["t1"] + 2][:12]
     extra_local = [j + 1 for j, i in enumerate(idxs)
-                   if i in set(cand.get("extra", []))][:8]
+                   if i in set(cand.get("extra", []))][
+                       :JUDGE_MAX_EXTRA_CANDIDATES_PER_CHUNK]
     if miss or extra_local:
         user += (
             "\n\nASR CROSS-CHECK — a second speech recogniser "
@@ -2236,6 +2306,11 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
             "noise, or belongs to another moment): DROP N\n"
             "- Numbered line spoken at a clearly different time "
             "or in different order: TIME N offset-seconds\n"
+            "DROP is destructive: use it ONLY when you are "
+            "certain no human speaks that line. Quiet, "
+            "whispered, shouted, crying or music-covered speech "
+            "is still dialogue — keep it. If unsure, keep the "
+            "line. At most 2 DROP lines in this chunk.\n"
             "If an item is wrong, output nothing for it. Never "
             "invent dialogue that is not clearly spoken.")
         for m in miss:
@@ -2281,11 +2356,18 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
     if missing:
         print(f"video chunk {chunk_no}: {len(missing)} lines "
               f"missing, repairing text-only", flush=True)
-        local = _text_fallback_lines(
-            model, [lines[j] for j in missing], system_text,
-            start_ki, limiter)
-        for k, j in enumerate(missing):
-            out[idxs[j]] = local[k]
+        try:
+            local = _text_fallback_lines(
+                model, [lines[j] for j in missing], system_text,
+                start_ki, limiter)
+            for k, j in enumerate(missing):
+                out[idxs[j]] = local[k]
+        except Exception as e:
+            print(f"video chunk {chunk_no}: repair failed ({e}) "
+                  f"— keeping {len(missing)} cues untranslated "
+                  f"rather than losing the chunk", flush=True)
+            for j in missing:
+                out[idxs[j]] = lines[j]
     out = _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs,
                                 out, system_text, b64, start_ki,
                                 limiter)
@@ -2308,7 +2390,9 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
             continue
         m = re.match(r"DROP\s+(\d+)", line)
         if m and int(m.group(1)) in extra_local:
-            drops.append(idxs[int(m.group(1)) - 1])
+            gi = idxs[int(m.group(1)) - 1]
+            if gi not in drops:
+                drops.append(gi)
             continue
         m = re.match(r"TIME\s+(\d+)\s+\[?(\d+(?:\.\d+)?)s?\]?",
                      line)
@@ -2317,6 +2401,16 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
             new_start = chunk["t0"] + float(m.group(2))
             if abs(new_start - float(cues[gi]["start"])) <= 10:
                 times[gi] = round(new_start, 2)
+    if len(drops) > JUDGE_MAX_DROPS_PER_CHUNK:
+        print(f"video chunk {chunk_no}: judge asked to drop "
+              f"{len(drops)} lines (max "
+              f"{JUDGE_MAX_DROPS_PER_CHUNK}) — judge unreliable "
+              f"here, keeping all cues in this chunk", flush=True)
+        drops = []
+    for gi in drops:
+        print(f"video chunk {chunk_no}: judge DROP cue {gi} "
+              f"[{float(cues[gi]['start']):.1f}s] "
+              f"{cues[gi]['text']!r}", flush=True)
     if adds or drops or times:
         print(f"video chunk {chunk_no}: judge confirmed "
               f"{len(adds)} adds, {len(drops)} drops, "
@@ -2358,6 +2452,18 @@ def gemini_translate_video(cues, system_text, video, duration,
                 judge = prog["judge"]
                 judge["times"] = {int(k): v for k, v in
                                   judge.get("times", {}).items()}
+                if prog.get("judge_v") != 2:
+                    # Drops checkpointed by the old uncapped judge
+                    # must never be replayed; keep translations,
+                    # adds and time moves, discard only drops.
+                    if judge.get("drops"):
+                        print(f"checkpoint: discarding "
+                              f"{len(judge['drops'])} old uncapped "
+                              f"judge drops, keeping those cues",
+                              flush=True)
+                    judge["drops"] = []
+                judge["drops"] = _limit_judge_drops(
+                    judge.get("drops", []), cues, "checkpoint")
             print(f"video translation checkpoint: {len(done)} lines "
                   f"already done", flush=True)
     todo = [(n, ch) for n, ch in enumerate(chunks)
@@ -2373,7 +2479,7 @@ def gemini_translate_video(cues, system_text, video, duration,
             return
         with ckpt_lock:
             _ckpt_upload(ckpt_rel, "trans-video-progress.json",
-                         {"fp": fp,
+                         {"fp": fp, "judge_v": 2,
                           "done": {str(k): v
                                    for k, v in done.items()},
                           "judge": {"adds": judge["adds"],
@@ -2415,22 +2521,46 @@ def gemini_translate_video(cues, system_text, video, duration,
     if todo:
         model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
         failed = run_chunks(todo, model)
-        if failed:
-            if _GEMINI_MODEL_IDX[0] + 1 >= len(_GEMINI_MODELS):
-                raise RuntimeError(
-                    f"{len(failed)} video chunks failed, no fallback")
+        if failed and _GEMINI_MODEL_IDX[0] + 1 < len(_GEMINI_MODELS):
             _GEMINI_MODEL_IDX[0] += 1
             _SPENT_KEYS.clear()
             model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
             print(f"switching model to {model} for "
                   f"{len(failed)} chunks", flush=True)
             failed = run_chunks(failed, model)
-            if failed:
-                raise RuntimeError(
-                    f"{len(failed)} video chunks failed on {model}")
+        if failed:
+            # A failed chunk must never take its dialogue (or the
+            # whole film) down: text-only fallback per chunk, and
+            # if even that fails keep the cues untranslated.
+            limiter = _RateLimiter(n_buckets)
+            for n, ch in failed:
+                idxs = ch["idxs"]
+                lines = [cues[i]["text"] for i in idxs]
+                try:
+                    local = _text_fallback_lines(
+                        model, lines, system_text, n, limiter)
+                    done.update({idxs[j]: v
+                                 for j, v in local.items()})
+                    print(f"video chunk {n}: recovered text-only "
+                          f"({len(lines)} lines kept)", flush=True)
+                except Exception as e:
+                    print(f"video chunk {n}: text fallback failed "
+                          f"({e}) — keeping {len(lines)} cues "
+                          f"untranslated rather than losing them",
+                          flush=True)
+                    done.update({idxs[j]: lines[j]
+                                 for j in range(len(lines))})
+                save_ckpt()
     if len(done) != len(cues):
-        raise RuntimeError(
-            f"video translation incomplete: {len(done)}/{len(cues)}")
+        missing_idx = [i for i in range(len(cues)) if i not in done]
+        print(f"video translation incomplete "
+              f"({len(done)}/{len(cues)}) — keeping "
+              f"{len(missing_idx)} cues untranslated: "
+              f"{missing_idx[:20]}", flush=True)
+        for i in missing_idx:
+            done[i] = cues[i]["text"]
+    judge["drops"] = _limit_judge_drops(judge.get("drops", []),
+                                        cues, "film", log=False)
     return [done[i] for i in range(len(cues))], judge
 
 
@@ -3775,19 +3905,30 @@ def _silence_gate(segs, speech):
     provably-silent ones. No guessing."""
     if not speech:
         return segs, 0
-    kept, dropped = [], 0
-    j = 0
+    overlaps, j = [], 0
     for s in segs:
         while j < len(speech) and speech[j][1] < s["start"]:
             j += 1
-        overlap = 0.0
-        k = j
+        overlap, k = 0.0, j
         while k < len(speech) and speech[k][0] < s["end"]:
             overlap += max(0.0, min(s["end"], speech[k][1])
                            - max(s["start"], speech[k][0]))
             k += 1
-        if overlap <= 0.02:
+        overlaps.append(overlap)
+    n_drop = sum(1 for ov in overlaps if ov <= 0.02)
+    if n_drop > _judge_drop_cap(len(segs)):
+        print(f"silence gate REJECTED: would drop {n_drop}/"
+              f"{len(segs)} cues (cap "
+              f"{_judge_drop_cap(len(segs))}) — keeping all cues",
+              flush=True)
+        return segs, 0
+    kept, dropped = [], 0
+    for s, ov in zip(segs, overlaps):
+        if ov <= 0.02:
             dropped += 1
+            print(f"silence gate DROP [{s['start']:.1f}s] "
+                  f"{(s.get('en') or s.get('my') or '')!r}",
+                  flush=True)
             continue
         kept.append(s)
     return kept, dropped
@@ -3899,8 +4040,11 @@ def _vad_snap_gate(segs, speech, weak=None, window=0.3, offset=0.19):
     gate = weak or speech
     onsets = [a + 0.1 for a, _b in speech]  # undo the 0.1 pad
     segs = sorted(segs, key=lambda s: s["start"])
-    kept, snapped, dropped = [], 0, 0
-    j = 0
+    # Pre-compute overlaps so a mass-drop (VAD misfiring on a
+    # music-heavy film — measured 16 real lines flagged on
+    # f786cee3fd) trips the circuit breaker and keeps every cue;
+    # snapping still applies.
+    overlaps, j = [], 0
     for s in segs:
         while j < len(gate) and gate[j][1] < s["start"]:
             j += 1
@@ -3909,8 +4053,21 @@ def _vad_snap_gate(segs, speech, weak=None, window=0.3, offset=0.19):
             overlap += max(0.0, min(s["end"], gate[k][1])
                            - max(s["start"], gate[k][0]))
             k += 1
-        if overlap <= 0.02:
+        overlaps.append(overlap)
+    n_drop = sum(1 for ov in overlaps if ov <= 0.02)
+    drop_allowed = n_drop <= _judge_drop_cap(len(segs))
+    if n_drop and not drop_allowed:
+        print(f"vad gate REJECTED: would drop {n_drop}/"
+              f"{len(segs)} cues (cap "
+              f"{_judge_drop_cap(len(segs))}) — keeping all cues, "
+              f"snapping only", flush=True)
+    kept, snapped, dropped = [], 0, 0
+    for s, overlap in zip(segs, overlaps):
+        if overlap <= 0.02 and drop_allowed:
             dropped += 1
+            print(f"vad gate DROP [{s['start']:.1f}s] "
+                  f"{(s.get('en') or s.get('my') or '')!r}",
+                  flush=True)
             continue
         s = dict(s)
         best = min(onsets, key=lambda o: abs(o + offset - s["start"]),
@@ -4559,9 +4716,15 @@ def main_draft():
                   "TEXT_TRANSLATE set)", flush=True)
             mys = gemini_translate([c["text"] for c in cues],
                                    system_text, ckpt_rel)
+        # Final defence: re-check the drop cap at apply time so
+        # no path (checkpoint, text-only, future code) can mass-
+        # delete dialogue; over-cap = keep every cue.
+        judge["drops"] = _limit_judge_drops(
+            judge.get("drops", []), cues, "apply", log=False)
+        drop_set = set(judge["drops"])
         segs = []
         for i, (c, m) in enumerate(zip(cues, mys)):
-            if i in set(judge.get("drops", [])):
+            if i in drop_set:
                 continue  # judge confirmed: not spoken
             st, en = float(c["start"]), float(c["end"])
             if i in judge.get("times", {}):
