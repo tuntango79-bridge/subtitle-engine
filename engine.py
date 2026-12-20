@@ -61,7 +61,9 @@ STATUS_PATH = os.environ.get("STATUS_PATH", "")
 EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
 GBASE = "https://generativelanguage.googleapis.com/v1beta"
 CHUNK_S = 240
-PAUSE_SPLIT = 0.45
+PAUSE_SPLIT = 0.8  # was 0.45: split cues into unreadable fragments
+# (2026-12-20 audit: 18.6% of cues <0.8s). Sentence punctuation
+# still splits; a real speaker-change pause is usually >=0.8s.
 WORK = pathlib.Path("job")
 WORK.mkdir(exist_ok=True)
 
@@ -3089,12 +3091,36 @@ def build_caption_cues(data, ivs):
 
 
 # ------------------------------------------------- Scicom word alignment
+_CLAUSE_NEXT = {"and", "but", "or", "because", "so", "when", "if",
+                "that", "which", "while", "then", "before", "after",
+                "until", "though", "although"}
+
+
+def _clause_cut(ew, lo, hi, target):
+    """Best EN word index in (lo, hi) to cut at: prefer a clause
+    boundary (punctuation on the previous word, or a conjunction
+    starting the next part) nearest the proportional target.
+    Falls back to target — a meaning boundary, not equal words."""
+    best, best_score = target, None
+    for k in range(max(lo + 1, target - 4), min(hi, target + 5)):
+        prev = ew[k - 1].strip()
+        nxt = re.sub(r"[^a-z]", "", ew[k].lower()) if k < len(ew) else ""
+        boundary = (prev.endswith((",", ";", ":", "—", "-", "…"))
+                    or nxt in _CLAUSE_NEXT)
+        score = abs(k - target) - (3 if boundary else 0)
+        if best_score is None or score < best_score:
+            best, best_score = k, score
+    return best
+
+
 def _split_long_segs(segs, max_my=7):
     """Split cues with >max_my Burmese words so no cue renders as a
-    wall / merged line. When aligned EN word times are attached
-    (_wt, from align_segs_scicom) each part takes the exact start
-    of its first EN word and end of its last; otherwise en/my/time
-    split proportionally by word count. _wt never leaves here."""
+    wall / merged line. Cut points follow EN clause boundaries
+    (punctuation/conjunction) nearest the proportional point, and
+    the MY text is cut at the same fraction — not equal word
+    counts on both sides. When aligned EN word times are attached
+    (_wt) each part takes the exact start of its first EN word and
+    end of its last. _wt never leaves here."""
     out = []
     for s in segs:
         mw = s["my"].split(); ew = s["en"].split()
@@ -3103,15 +3129,29 @@ def _split_long_segs(segs, max_my=7):
             continue
         wt = s.get("_wt") or []
         n = (len(mw) + max_my - 1) // max_my
+        # EN cut indices at clause boundaries
+        ecuts = [0]
+        for k in range(1, n):
+            target = round(k * len(ew) / n)
+            ecuts.append(_clause_cut(ew, ecuts[-1], len(ew), target)
+                         if len(ew) > n else target)
+        ecuts.append(len(ew))
+        # MY cuts at the same fractions, each part >=1 word
+        mcuts = [0]
+        for k in range(1, n):
+            frac = ecuts[k] / max(1, len(ew))
+            mcuts.append(min(len(mw) - (n - k),
+                             max(mcuts[-1] + 1, round(frac * len(mw)))))
+        mcuts.append(len(mw))
         for k in range(n):
-            a, b = k * len(mw) // n, (k + 1) * len(mw) // n
-            ea, eb = k * len(ew) // n, (k + 1) * len(ew) // n
+            a, b = mcuts[k], mcuts[k + 1]
+            ea, eb = ecuts[k], ecuts[k + 1]
             if len(wt) == len(ew) and eb > ea:
                 t0 = wt[ea][0]
                 t1 = wt[eb - 1][1] + 0.25
             else:
-                t0 = s["start"] + (s["end"] - s["start"]) * k / n
-                t1 = s["start"] + (s["end"] - s["start"]) * (k + 1) / n
+                t0 = s["start"] + (s["end"] - s["start"]) * a / len(mw)
+                t1 = s["start"] + (s["end"] - s["start"]) * b / len(mw)
             part = {k2: v for k2, v in s.items() if k2 != "_wt"}
             part.update({"my": " ".join(mw[a:b]),
                          "en": " ".join(ew[ea:eb]),
@@ -3122,9 +3162,12 @@ def _split_long_segs(segs, max_my=7):
 
 
 def _cap_duration(segs):
-    """Never linger into silence: max 0.45s/MY word + 0.6s."""
+    """Never linger far into silence: max 0.55s/MY word + 0.8s,
+    floor 1.2s. (Was 0.45/word+0.6 with a 0.4s floor — combined
+    with the overlap cap it squeezed 18.6% of cues under 0.8s,
+    2026-12-20 audit.)"""
     for s in segs:
-        cap = s["start"] + 0.45 * max(1, len(s["my"].split())) + 0.6
+        cap = s["start"] + max(1.2, 0.55 * max(1, len(s["my"].split())) + 0.8)
         if s["end"] > cap:
             s["end"] = round(cap, 3)
         if s["end"] < s["start"] + 0.4:
@@ -3139,12 +3182,121 @@ def _cap_overlaps(segs):
     return segs
 
 
-def _clean_segs(segs):
-    """Final cue hygiene on EVERY draft and render: sort by start
-    (aligned cues can come back out of order — a later cue starting
-    seconds before the previous one reads as 'not matching'), drop
-    exact duplicates at the same time, cap overlaps, and drop cues
-    squeezed to nothing. Never re-extend past the next cue."""
+def _merge_short_segs(segs, max_gap=0.35, max_my=9):
+    """Merge fragment neighbours back into one readable cue: gap
+    <=0.35s (same breath — a speaker change pauses longer), at
+    least one side short (<1.0s, <=3 MY words or <=2 EN words),
+    combined <=9 MY words, and the left cue does not end a
+    sentence unless it is itself a tiny fragment. Start stays at
+    the first word's real start; end at the last word's real end.
+    No time is invented."""
+    out = []
+    for s in segs:
+        if out:
+            p = out[-1]
+            gap = s["start"] - p["end"]
+            p_my, s_my = len(p["my"].split()), len(s["my"].split())
+            p_en, s_en = len(p["en"].split()), len(s["en"].split())
+            short = (p["end"] - p["start"] < 1.0 or s["end"] - s["start"] < 1.0
+                     or p_my <= 3 or s_my <= 3 or p_en <= 2 or s_en <= 2)
+            sentence_end = bool(re.search(r"[.!?…]$", p["en"].strip()))
+            if (0 <= gap <= max_gap and short
+                    and p_my + s_my <= max_my
+                    and (not sentence_end or p_my <= 2 or p_en <= 2)):
+                p["en"] = (p["en"] + " " + s["en"]).strip()
+                p["my"] = (p["my"] + " " + s["my"]).strip()
+                p["end"] = s["end"]
+                if p.get("_wt") and s.get("_wt"):
+                    p["_wt"] = p["_wt"] + s["_wt"]
+                continue
+        out.append(dict(s))
+    return out
+
+
+def _enforce_min_duration(segs, min_dur=1.1):
+    """A cue shorter than min_dur extends its END into the silence
+    gap after it, up to next.start-0.05 — never into the next
+    cue, never moving any start (starts are real speech onsets).
+    If the next line starts sooner, the cue stays short: that is
+    real fast dialogue, not a defect to paper over."""
+    for i, s in enumerate(segs):
+        want = s["start"] + min_dur
+        if s["end"] >= want:
+            continue
+        limit = (segs[i + 1]["start"] - 0.05
+                 if i + 1 < len(segs) else want)
+        if limit > s["end"]:
+            s["end"] = round(min(want, limit), 3)
+    return segs
+
+
+def _speech_intervals(video):
+    """Non-silent intervals from ffmpeg silencedetect at -40dB
+    (conservative: only true silence counts). Returns [] on any
+    failure so callers keep cues unchanged."""
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-v", "info", "-i", str(video), "-vn",
+             "-af", "silencedetect=noise=-40dB:d=0.4",
+             "-f", "null", "-"],
+            capture_output=True, text=True, timeout=900)
+        sil, start = [], None
+        for line in r.stderr.splitlines():
+            m = re.search(r"silence_start:\s*([\d.]+)", line)
+            if m:
+                start = float(m.group(1))
+            m = re.search(r"silence_end:\s*([\d.]+)", line)
+            if m and start is not None:
+                sil.append((start, float(m.group(1))))
+                start = None
+        if not sil:
+            return []
+        speech, prev = [], 0.0
+        for a, b in sil:
+            if a > prev:
+                speech.append((prev, a))
+            prev = max(prev, b)
+        speech.append((prev, float("inf")))
+        return speech
+    except Exception as e:
+        print("silence detect skipped:", e, flush=True)
+        return []
+
+
+def _silence_gate(segs, speech):
+    """Drop cues lying ENTIRELY in detected silence (ASR
+    hallucination over music/noise — the 'words with no speech'
+    failure). Any overlap with real audio energy keeps the cue:
+    quiet speech, breathing and song all have energy, so this
+    gate alone cannot remove those; it only removes the
+    provably-silent ones. No guessing."""
+    if not speech:
+        return segs, 0
+    kept, dropped = [], 0
+    j = 0
+    for s in segs:
+        while j < len(speech) and speech[j][1] < s["start"]:
+            j += 1
+        overlap = 0.0
+        k = j
+        while k < len(speech) and speech[k][0] < s["end"]:
+            overlap += max(0.0, min(s["end"], speech[k][1])
+                           - max(s["start"], speech[k][0]))
+            k += 1
+        if overlap <= 0.02:
+            dropped += 1
+            continue
+        kept.append(s)
+    return kept, dropped
+
+
+def _clean_segs(segs, fix_timing=False):
+    """Final cue hygiene: sort by start, drop exact duplicates,
+    cap overlaps/duration, drop cues squeezed to nothing.
+    fix_timing=True (DRAFT only): merge short fragments and
+    enforce a readable minimum duration into the following gap.
+    Render/export keeps fix_timing=False so the user's own edits
+    are never merged or retimed behind their back."""
     segs = [dict(s) for s in segs if (s.get("my") or "").strip()]
     segs.sort(key=lambda s: (s["start"], s["end"]))
     out, seen = [], set()
@@ -3154,7 +3306,11 @@ def _clean_segs(segs):
             continue
         seen.add(key)
         out.append(s)
+    if fix_timing:
+        out = _merge_short_segs(out)
     out = _cap_overlaps(_cap_duration(out))
+    if fix_timing:
+        out = _enforce_min_duration(out)
     out = _cap_overlaps(out)
     return [s for s in out if s["end"] > s["start"] + 0.05]
 
@@ -3510,15 +3666,27 @@ def align_segs_scicom(video, segs, matrix_results=None):
                   "times", flush=True)
             return segs
         new = [dict(s) for s in segs]
+        rejected = 0
         for i, s in enumerate(new):
             if i in cw:
                 ns = cw[i][0]["start"]; ne = cw[i][-1]["end"]
+                # Sanity gate: the aligned window must stay near
+                # the ASR window for THIS cue. The greedy word
+                # mapping can latch onto a repeated word seconds
+                # away and drag the cue with it; ASR word times
+                # are the fallback, never a guessed shift.
+                if ns < s["start"] - 2.0 or ns > s["end"] + 1.5 \
+                        or ne < s["start"] - 1.0 or ne <= ns:
+                    rejected += 1
+                    continue
                 s["start"] = round(ns, 3)
-                s["end"] = round(min(ne + 0.25, ns + 0.45 * max(1, len(s["my"].split())) + 0.6), 3)
+                s["end"] = round(min(ne + 0.25, ns + max(1.2, 0.55 * max(1, len(s["my"].split())) + 0.8)), 3)
                 s["_wt"] = [(w["start"], w["end"]) for w in cw[i]]
-        new = _cap_overlaps(_cap_duration(new))
+        if rejected:
+            print(f"align: {rejected} cues rejected by sanity gate "
+                  f"(kept ASR times)", flush=True)
         new = _split_long_segs(new)
-        new = _cap_overlaps(_cap_duration(new))
+        new = _clean_segs(new, fix_timing=True)
         print(f"align done: {len(segs)} -> {len(new)} segs", flush=True)
         return new
     except Exception as e:
@@ -3750,7 +3918,16 @@ def main_draft():
                                  matrix_results=align_box.get("results"))
         # Split long/merged cues on EVERY draft, aligned or not
         # (idempotent after alignment: already <=7 MY words).
-        segs = _clean_segs(_split_long_segs(segs))
+        # fix_timing: merge fragments + readable minimum duration.
+        segs = _clean_segs(_split_long_segs(segs), fix_timing=True)
+        # Silence gate: drop cues lying entirely in true silence
+        # (ASR hallucination over music/noise). Conservative
+        # -40dB; any audio energy keeps the cue.
+        if video and pathlib.Path(video).exists():
+            segs, dropped = _silence_gate(segs, _speech_intervals(video))
+            if dropped:
+                print(f"silence gate: dropped {dropped} cues in "
+                      f"silence", flush=True)
         # Checkpoint final segs BEFORE preview/upload: a late
         # failure (preview crash) must resume here, not redo
         # ASR+translation+alignment.
