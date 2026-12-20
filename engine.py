@@ -1458,226 +1458,19 @@ def transcribe(wav, duration, cb, ckpt_rel=None, prompt="",
     return {"segments": segs, "words": words}
 
 
-# ------------------------------------------------- ASR cross-check
-# Whisper (Groq) misses/garbles lines; VAD snapping cannot fix a
-# cue whose TEXT belongs to another moment or a line never
-# transcribed. Second independent ASR (Parakeet TDT 0.6B v3 ONNX
-# via onnx-asr, free, no quota, ~640MB int8 model downloaded on
-# the runner) diffs against the Whisper cues: phrases Parakeet
-# heard with no matching cue = missing-line candidates; cues with
-# no Parakeet/VAD support = extra-line candidates. Candidates go
-# to Gemini IN the existing video-translation request (no extra
-# quota) as judge: it watches the clip, confirms ADD/DROP/TIME.
-# Any Parakeet failure -> no candidates, draft proceeds as before.
-#
-# DIALOGUE-LOSS GUARDS (2026-12-20): a missing real line is far
-# worse than one extra fragment, so DROP is deliberately hard:
-# at most 2 drops per chunk and max(3, 1% of cues) per film; a
-# judge that asks for more is treated as unreliable and ALL its
-# drops are discarded (every cue kept). Every accepted drop is
-# logged with time + text so losses are auditable in run logs.
-JUDGE_MAX_DROPS_PER_CHUNK = 2
-JUDGE_MAX_EXTRA_CANDIDATES_PER_CHUNK = 4
+# NOTE (Aung, 2026-12-20): the Parakeet ASR cross-check +
+# Gemini judge ADD/DROP/TIME method was REMOVED from the app
+# path. It was deployed before a full-film test and lost ~1/5
+# of dialogue on job f786cee3fd. RULE: a new method enters
+# the app only after testing proves it good and Aung approves
+# ("နည်းသစ်တွေကိုစမ်းလို့အဆင်ပြေမှ appထဲထည့်ရမှာ").
+# Proven parts kept: Groq temp0/prompt/overlap/VAD cuts, VAD
+# onset snap, pronoun-by-context rules + post-check.
 
-
-def _judge_drop_cap(n_cues):
+def _drop_cap(n_cues):
+    """Mass-drop circuit breaker for the VAD/silence gates:
+    never drop more than max(3, 1% of cues) as 'no speech'."""
     return max(3, int(round(0.01 * max(0, n_cues))))
-
-
-def _limit_judge_drops(drops, cues, context, log=True):
-    """Circuit breaker: dedupe drops; if they exceed the film cap
-    the judge is misfiring, so keep EVERY cue (return []). Logs
-    each accepted drop (time + EN text) and any rejection."""
-    uniq = []
-    for d in drops or []:
-        try:
-            d = int(d)
-        except (TypeError, ValueError):
-            continue
-        if 0 <= d < len(cues) and d not in uniq:
-            uniq.append(d)
-    cap = _judge_drop_cap(len(cues))
-    if len(uniq) > cap:
-        print(f"judge drops REJECTED ({context}): {len(uniq)} drops "
-              f"exceeds cap {cap} for {len(cues)} cues — keeping "
-              f"all cues", flush=True)
-        return []
-    for d in uniq if log else []:
-        c = cues[d]
-        print(f"judge DROP accepted ({context}): cue {d} "
-              f"[{float(c['start']):.1f}s] {c['text']!r}", flush=True)
-    return uniq
-
-
-def _parakeet_words(wav, duration, speech=None):
-    """[{word,start,end}] from Parakeet, or [] on any failure.
-    Audio is recognised in <=25s VAD-grouped segments (model max
-    ~20-30s); token timestamps are starts, word end = next start."""
-    if os.environ.get("SKIP_PARAKEET"):
-        return []
-    try:
-        import numpy as np
-        import onnx_asr
-        raw = pathlib.Path(wav).read_bytes()
-        i = raw.find(b"data")
-        if i < 0:
-            return []
-        audio = np.frombuffer(raw[i + 8:], dtype=np.int16)
-        audio = audio.astype(np.float32) / 32768.0
-        # group VAD speech into <=25s windows (pad 0.3s)
-        windows = []
-        if speech:
-            cur_a, cur_b = None, None
-            for a, b in speech:
-                if cur_a is None:
-                    cur_a, cur_b = a, b
-                elif b - cur_a <= 25 and a - cur_b < 2.0:
-                    cur_b = b
-                else:
-                    windows.append((cur_a, cur_b))
-                    cur_a, cur_b = a, b
-            if cur_a is not None:
-                windows.append((cur_a, cur_b))
-        if not windows:
-            windows = [(t, min(duration, t + 25))
-                       for t in range(0, int(duration), 25)]
-        model = onnx_asr.load_model(
-            "nemo-parakeet-tdt-0.6b-v3", quantization="int8",
-            providers=["CPUExecutionProvider"]).with_timestamps()
-        words = []
-        for a, b in windows:
-            a2, b2 = max(0.0, a - 0.3), min(duration, b + 0.3)
-            seg = audio[int(a2 * 16000):int(b2 * 16000)]
-            if len(seg) < 1600:
-                continue
-            try:
-                res = model.recognize(seg, sample_rate=16000)
-            except Exception as e:
-                print("parakeet segment skipped:", e, flush=True)
-                continue
-            toks = getattr(res, "tokens", None) or []
-            tss = getattr(res, "timestamps", None) or []
-            cur, cur_t = "", None
-            pairs = []
-            for tok, ts in zip(toks, tss):
-                if tok.startswith((" ", "\u2581")) or cur == "":
-                    if cur.strip():
-                        pairs.append((cur.strip(), cur_t))
-                    cur, cur_t = tok, ts
-                else:
-                    cur += tok
-            if cur.strip():
-                pairs.append((cur.strip(), cur_t))
-            if not pairs and getattr(res, "text", ""):
-                # no token times: spread words over the window
-                ws = res.text.split()
-                step = (b2 - a2) / max(1, len(ws))
-                pairs = [(w, k * step) for k, w in enumerate(ws)]
-            for k, (w, ts) in enumerate(pairs):
-                st = a2 + float(ts or 0)
-                en = (a2 + float(pairs[k + 1][1])
-                      if k + 1 < len(pairs) else min(b2, st + 0.4))
-                words.append({"word": w, "start": round(st, 2),
-                              "end": round(max(en, st + 0.05), 2)})
-        words.sort(key=lambda w: w["start"])
-        print(f"parakeet: {len(words)} words from "
-              f"{len(windows)} segments", flush=True)
-        return words
-    except Exception as e:
-        print("parakeet skipped (cross-check off):", e, flush=True)
-        return []
-
-
-def _norm_word(w):
-    return re.sub(r"[^a-z0-9']", "", str(w).lower())
-
-
-def _asr_candidates(cues, pk_words, weak=None):
-    """Diff Parakeet words vs Whisper cues.
-    Returns {"missing": [{start,end,text}], "extra": [cue idx]}.
-    Missing: Parakeet phrase (>=2 words, split on >0.7s gap or
-    sentence end) whose words mostly do NOT appear in any cue
-    overlapping its window (+-2s), with VAD weak-speech support
-    when available. Extra: cue whose words mostly do not appear
-    in Parakeet near its time. Both are only CANDIDATES — the
-    Gemini video judge confirms before anything changes."""
-    if not pk_words or not cues:
-        return {"missing": [], "extra": []}
-    cue_words = []
-    for ci, c in enumerate(cues):
-        for w in str(c["text"]).split():
-            nw = _norm_word(w)
-            if nw:
-                cue_words.append((nw, float(c["start"]),
-                                  float(c["end"]), ci))
-
-    def matched(word, t0, t1, pool):
-        return any(pw == word and p1 >= t0 - 2 and p0 <= t1 + 2
-                   for pw, p0, p1, *_ in pool)
-
-    # phrases from Parakeet
-    phrases, cur = [], [pk_words[0]]
-    for prev, w in zip(pk_words, pk_words[1:]):
-        if (w["start"] - prev["end"] > 0.7
-                or re.search(r"[.!?]$", prev["word"])):
-            phrases.append(cur)
-            cur = [w]
-        else:
-            cur.append(w)
-    phrases.append(cur)
-    missing = []
-    for ph in phrases:
-        ws = [_norm_word(w["word"]) for w in ph]
-        ws = [w for w in ws if w]
-        if len(ws) < 2:
-            continue
-        t0, t1 = ph[0]["start"], ph[-1]["end"]
-        hits = sum(1 for w in ws if matched(w, t0, t1, cue_words))
-        if hits / len(ws) >= 0.4:
-            continue
-        if weak:
-            ov = sum(max(0.0, min(t1, b) - max(t0, a))
-                     for a, b in weak if b > t0 and a < t1)
-            if ov < 0.1:
-                continue  # no speech support: likely hallucination
-        missing.append({"start": round(t0, 2), "end": round(t1, 2),
-                        "text": " ".join(w["word"] for w in ph)})
-    pk_pool = [(_norm_word(w["word"]), w["start"], w["end"])
-               for w in pk_words]
-    extra = []
-    # Coverage guard: if Parakeet heard far fewer words than
-    # Whisper transcribed, it failed on much of the film (quiet /
-    # shouted / music-heavy dialogue) — its silence proves
-    # nothing, so offer NO extra candidates at all.
-    cue_word_total = len(cue_words)
-    if cue_word_total and len(pk_words) < 0.3 * cue_word_total:
-        print(f"asr cross-check: parakeet coverage low "
-              f"({len(pk_words)} vs {cue_word_total} cue words) — "
-              f"no extra-line candidates, cues kept", flush=True)
-    else:
-        for ci, c in enumerate(cues):
-            ws = [w for w in (_norm_word(x)
-                              for x in str(c["text"]).split()) if w]
-            if not ws or len(ws) > 8:
-                continue  # long cues are dialogue, never drop fodder
-            hits = sum(1 for w in ws
-                       if matched(w, float(c["start"]),
-                                  float(c["end"]), pk_pool))
-            if hits / len(ws) >= 0.3:
-                continue
-            if weak:
-                # Real speech under the cue (even weak/whispered)
-                # protects it: Parakeet missing a quiet line must
-                # not turn that line into a drop candidate.
-                t0, t1 = float(c["start"]), float(c["end"])
-                ov = sum(max(0.0, min(t1, b) - max(t0, a))
-                         for a, b in weak if b > t0 and a < t1)
-                if ov >= 0.15:
-                    continue
-            extra.append(ci)
-    print(f"asr cross-check: {len(missing)} missing-line and "
-          f"{len(extra)} extra-line candidates", flush=True)
-    return {"missing": missing, "extra": extra}
 
 
 # ----------------------------------------------------------------- cues
@@ -2245,8 +2038,7 @@ def _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs, out,
 
 
 def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
-                           video, start_ki, limiter, extract_sem,
-                           candidates=None):
+                           video, start_ki, limiter, extract_sem):
     """One video chunk -> {global cue idx: my} ('' = song/no
     dialogue). Refusal or clip failure falls back to text-only for
     the whole chunk; missing numbers are repaired text-only."""
@@ -2275,7 +2067,7 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
             _extract_clip(video, chunk["t0"], chunk["t1"], clip)
         b64 = base64.b64encode(clip.read_bytes()).decode()
     except Exception as e:
-        return whole_text_fallback(f"clip extract failed ({e})"), [], [], {}
+        return whole_text_fallback(f"clip extract failed ({e})")
     finally:
         try:
             clip.unlink()
@@ -2287,39 +2079,6 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
     user = ("Watch the clip, then translate each numbered line. "
             "Output ONLY the numbered Burmese lines, same numbers, "
             "nothing else.\n\n" + numbered)
-    cand = candidates or {}
-    miss = [m for m in cand.get("missing", [])
-            if chunk["t0"] - 2 <= m["start"] <= chunk["t1"] + 2][:12]
-    extra_local = [j + 1 for j, i in enumerate(idxs)
-                   if i in set(cand.get("extra", []))][
-                       :JUDGE_MAX_EXTRA_CANDIDATES_PER_CHUNK]
-    if miss or extra_local:
-        user += (
-            "\n\nASR CROSS-CHECK — a second speech recogniser "
-            "disagrees with the lines above. WATCH and LISTEN to "
-            "the clip and judge each item; do not trust either "
-            "recogniser blindly. After the numbered translations, "
-            "add ONLY confirmed corrections, one per line:\n"
-            "- Missing line really spoken but not in the numbered "
-            "lines: ADD [offset-seconds] Burmese translation\n"
-            "- Numbered line NOT actually spoken (music/moaning/"
-            "noise, or belongs to another moment): DROP N\n"
-            "- Numbered line spoken at a clearly different time "
-            "or in different order: TIME N offset-seconds\n"
-            "DROP is destructive: use it ONLY when you are "
-            "certain no human speaks that line. Quiet, "
-            "whispered, shouted, crying or music-covered speech "
-            "is still dialogue — keep it. If unsure, keep the "
-            "line. At most 2 DROP lines in this chunk.\n"
-            "If an item is wrong, output nothing for it. Never "
-            "invent dialogue that is not clearly spoken.")
-        for m in miss:
-            user += (f"\nPossible missing at "
-                     f"[{m['start'] - chunk['t0']:.0f}s]: "
-                     f"{m['text']}")
-        for n in extra_local:
-            user += f"\nPossible extra: line {n}"
-
     def body(with_meta):
         part = {"inlineData": {"mimeType": "video/mp4", "data": b64}}
         if with_meta:
@@ -2342,7 +2101,7 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
         d = _gemini_call(model, body(False), start_ki)
     text, refusal = _gemini_text_of(d)
     if refusal:
-        return whole_text_fallback(f"refusal ({refusal})"), [], [], {}
+        return whole_text_fallback(f"refusal ({refusal})")
     got = _parse_numbered(text)
     out, missing = {}, []
     for j, i in enumerate(idxs):
@@ -2371,52 +2130,7 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
     out = _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs,
                                 out, system_text, b64, start_ki,
                                 limiter)
-    # Judge corrections, validated against the candidates so the
-    # model cannot invent lines/times out of nowhere.
-    adds, drops, times = [], [], {}
-    for line in text.splitlines():
-        line = line.strip()
-        m = re.match(r"ADD\s*\[?(\d+(?:\.\d+)?)s?\]?\s+(.+)", line)
-        if m and miss:
-            off, my = float(m.group(1)), m.group(2).strip()
-            near = min(miss, key=lambda c: abs(
-                c["start"] - chunk["t0"] - off), default=None)
-            if (near and abs(near["start"] - chunk["t0"] - off) <= 3
-                    and my and my not in ("—", "-")):
-                adds.append({"start": near["start"],
-                             "end": max(near["end"],
-                                        near["start"] + 0.8),
-                             "en": near["text"], "my": my})
-            continue
-        m = re.match(r"DROP\s+(\d+)", line)
-        if m and int(m.group(1)) in extra_local:
-            gi = idxs[int(m.group(1)) - 1]
-            if gi not in drops:
-                drops.append(gi)
-            continue
-        m = re.match(r"TIME\s+(\d+)\s+\[?(\d+(?:\.\d+)?)s?\]?",
-                     line)
-        if m and 1 <= int(m.group(1)) <= len(idxs):
-            gi = idxs[int(m.group(1)) - 1]
-            new_start = chunk["t0"] + float(m.group(2))
-            if abs(new_start - float(cues[gi]["start"])) <= 10:
-                times[gi] = round(new_start, 2)
-    if len(drops) > JUDGE_MAX_DROPS_PER_CHUNK:
-        print(f"video chunk {chunk_no}: judge asked to drop "
-              f"{len(drops)} lines (max "
-              f"{JUDGE_MAX_DROPS_PER_CHUNK}) — judge unreliable "
-              f"here, keeping all cues in this chunk", flush=True)
-        drops = []
-    for gi in drops:
-        print(f"video chunk {chunk_no}: judge DROP cue {gi} "
-              f"[{float(cues[gi]['start']):.1f}s] "
-              f"{cues[gi]['text']!r}", flush=True)
-    if adds or drops or times:
-        print(f"video chunk {chunk_no}: judge confirmed "
-              f"{len(adds)} adds, {len(drops)} drops, "
-              f"{len(times)} time moves", flush=True)
-    return out, adds, drops, times
-
+    return out
 
 def _cues_fingerprint(cues):
     import hashlib
@@ -2428,7 +2142,7 @@ def _cues_fingerprint(cues):
 
 
 def gemini_translate_video(cues, system_text, video, duration,
-                           ckpt_rel=None, candidates=None):
+                           ckpt_rel=None):
     """Video-context translation for every cue. Chunks run in
     parallel across the key projects under a 5 RPM/key limiter;
     each finished chunk is checkpointed ('' song lines included)
@@ -2436,34 +2150,13 @@ def gemini_translate_video(cues, system_text, video, duration,
     aligned with cues; '' means song/no-dialogue."""
     chunks = _video_chunks(cues, duration)
     done = {}
-    judge = {"adds": [], "drops": [], "times": {}}
     fp = _cues_fingerprint(cues)
-    if candidates and (candidates.get("missing")
-                       or candidates.get("extra")):
-        fp += "-x" + hashlib.sha1(json.dumps(
-            candidates, sort_keys=True).encode()).hexdigest()[:8]
     if ckpt_rel is not None:
         prog = _ckpt_download(ckpt_rel, "trans-video-progress.json")
         if (prog and prog.get("fp") == fp
                 and isinstance(prog.get("done"), dict)):
             done = {int(k): v for k, v in prog["done"].items()
                     if 0 <= int(k) < len(cues)}
-            if isinstance(prog.get("judge"), dict):
-                judge = prog["judge"]
-                judge["times"] = {int(k): v for k, v in
-                                  judge.get("times", {}).items()}
-                if prog.get("judge_v") != 2:
-                    # Drops checkpointed by the old uncapped judge
-                    # must never be replayed; keep translations,
-                    # adds and time moves, discard only drops.
-                    if judge.get("drops"):
-                        print(f"checkpoint: discarding "
-                              f"{len(judge['drops'])} old uncapped "
-                              f"judge drops, keeping those cues",
-                              flush=True)
-                    judge["drops"] = []
-                judge["drops"] = _limit_judge_drops(
-                    judge.get("drops", []), cues, "checkpoint")
             print(f"video translation checkpoint: {len(done)} lines "
                   f"already done", flush=True)
     todo = [(n, ch) for n, ch in enumerate(chunks)
@@ -2479,13 +2172,9 @@ def gemini_translate_video(cues, system_text, video, duration,
             return
         with ckpt_lock:
             _ckpt_upload(ckpt_rel, "trans-video-progress.json",
-                         {"fp": fp, "judge_v": 2,
+                         {"fp": fp,
                           "done": {str(k): v
-                                   for k, v in done.items()},
-                          "judge": {"adds": judge["adds"],
-                                    "drops": judge["drops"],
-                                    "times": {str(k): v for k, v in
-                                              judge["times"].items()}}})
+                                   for k, v in done.items()}})
 
     def run_chunks(items, model):
         limiter = _RateLimiter(n_buckets)
@@ -2495,24 +2184,17 @@ def gemini_translate_video(cues, system_text, video, duration,
                 max_workers=max(1, min(30, len(items)))) as ex:
             futs = {ex.submit(_translate_video_chunk, model, n, ch,
                               cues, system_text, video, n, limiter,
-                              extract_sem, candidates): (n, ch)
+                              extract_sem): (n, ch)
                     for n, ch in items}
             for fut in as_completed(futs):
                 n, ch = futs[fut]
                 try:
-                    got, adds, drops, times = fut.result()
+                    got = fut.result()
                 except Exception as e:
                     print(f"video chunk {n} failed: {e}", flush=True)
                     failed.append((n, ch))
                     continue
                 done.update(got)
-                for ad in adds:
-                    if ad not in judge["adds"]:
-                        judge["adds"].append(ad)
-                for dr in drops:
-                    if dr not in judge["drops"]:
-                        judge["drops"].append(dr)
-                judge["times"].update(times)
                 save_ckpt()
                 print(f"video chunk {n} done "
                       f"({len(done)}/{len(cues)} lines)", flush=True)
@@ -2559,9 +2241,7 @@ def gemini_translate_video(cues, system_text, video, duration,
               f"{missing_idx[:20]}", flush=True)
         for i in missing_idx:
             done[i] = cues[i]["text"]
-    judge["drops"] = _limit_judge_drops(judge.get("drops", []),
-                                        cues, "film", log=False)
-    return [done[i] for i in range(len(cues))], judge
+    return [done[i] for i in range(len(cues))]
 
 
 # ------------------------------------------------------------------ OCR
@@ -3916,10 +3596,10 @@ def _silence_gate(segs, speech):
             k += 1
         overlaps.append(overlap)
     n_drop = sum(1 for ov in overlaps if ov <= 0.02)
-    if n_drop > _judge_drop_cap(len(segs)):
+    if n_drop > _drop_cap(len(segs)):
         print(f"silence gate REJECTED: would drop {n_drop}/"
               f"{len(segs)} cues (cap "
-              f"{_judge_drop_cap(len(segs))}) — keeping all cues",
+              f"{_drop_cap(len(segs))}) — keeping all cues",
               flush=True)
         return segs, 0
     kept, dropped = [], 0
@@ -4055,11 +3735,11 @@ def _vad_snap_gate(segs, speech, weak=None, window=0.3, offset=0.19):
             k += 1
         overlaps.append(overlap)
     n_drop = sum(1 for ov in overlaps if ov <= 0.02)
-    drop_allowed = n_drop <= _judge_drop_cap(len(segs))
+    drop_allowed = n_drop <= _drop_cap(len(segs))
     if n_drop and not drop_allowed:
         print(f"vad gate REJECTED: would drop {n_drop}/"
               f"{len(segs)} cues (cap "
-              f"{_judge_drop_cap(len(segs))}) — keeping all cues, "
+              f"{_drop_cap(len(segs))}) — keeping all cues, "
               f"snapping only", flush=True)
     kept, snapped, dropped = [], 0, 0
     for s, overlap in zip(segs, overlaps):
@@ -4618,8 +4298,8 @@ def main_draft():
     data = None
     vad_speech, vad_weak = [], []
     if not resumed and video and pathlib.Path(video).exists():
-        # VAD once, early: Groq chunk cuts + Parakeet segments +
-        # final onset snapping all reuse it.
+        # VAD once, early: Groq chunk cuts + final onset
+        # snapping both reuse it.
         vad_speech, vad_weak = _vad_speech_intervals(video)
     if not resumed:
         wav = WORK / "audio.wav"
@@ -4699,47 +4379,21 @@ def main_draft():
         align_thread = threading.Thread(target=_align_bg, daemon=True)
         if not os.environ.get("SKIP_ALIGN"):
             align_thread.start()
-        candidates = {"missing": [], "extra": []}
-        if not resumed and data is not None:
-            pk = _parakeet_words(WORK / "audio.wav", duration,
-                                 vad_speech or None)
-            candidates = _asr_candidates(cues, pk,
-                                         vad_weak or None)
-        judge = {"adds": [], "drops": [], "times": {}}
         if (video and pathlib.Path(video).exists()
                 and not os.environ.get("TEXT_TRANSLATE")):
-            mys, judge = gemini_translate_video(
-                cues, system_text, video, duration, ckpt_rel,
-                candidates=candidates)
+            mys = gemini_translate_video(
+                cues, system_text, video, duration, ckpt_rel)
         else:
             print("text-only translation (no source video or "
                   "TEXT_TRANSLATE set)", flush=True)
             mys = gemini_translate([c["text"] for c in cues],
                                    system_text, ckpt_rel)
-        # Final defence: re-check the drop cap at apply time so
-        # no path (checkpoint, text-only, future code) can mass-
-        # delete dialogue; over-cap = keep every cue.
-        judge["drops"] = _limit_judge_drops(
-            judge.get("drops", []), cues, "apply", log=False)
-        drop_set = set(judge["drops"])
         segs = []
-        for i, (c, m) in enumerate(zip(cues, mys)):
-            if i in drop_set:
-                continue  # judge confirmed: not spoken
-            st, en = float(c["start"]), float(c["end"])
-            if i in judge.get("times", {}):
-                shift = judge["times"][i] - st
-                st, en = st + shift, en + shift
-            segs.append({"start": st, "end": en, "en": c["text"],
+        for c, m in zip(cues, mys):
+            segs.append({"start": float(c["start"]),
+                         "end": float(c["end"]), "en": c["text"],
                          "my": clean_my(m)})
-        for ad in judge.get("adds", []):
-            segs.append({"start": ad["start"], "end": ad["end"],
-                         "en": ad["en"], "my": clean_my(ad["my"])})
         segs.sort(key=lambda x: x["start"])
-        if judge["adds"] or judge["drops"] or judge["times"]:
-            print(f"judge applied: +{len(judge['adds'])} "
-                  f"-{len(judge['drops'])} "
-                  f"moved {len(judge['times'])}", flush=True)
     except _AlignedResume:
         pass
     except Exception as e:
