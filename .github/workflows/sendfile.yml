@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: "Video URL to download and send"
+        description: "Video URL, or comma-separated part URLs in order to concatenate"
         required: true
         type: string
       thumb_url:
@@ -40,7 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work
-          curl -fL --retry 5 --retry-delay 5 -o work/video.mp4 "$VIDEO_URL"
+          IFS=',' read -ra PART_URLS <<< "$VIDEO_URL"; : > work/video.mp4; i=0; for part_url in "${PART_URLS[@]}"; do part_url="$(printf '%s' "$part_url" | xargs)"; [ -n "$part_url" ] || continue; echo "Downloading part $i"; curl -fL --retry 5 --retry-delay 5 -o "work/part$i" "$part_url"; test -s "work/part$i"; cat "work/part$i" >> work/video.mp4; rm "work/part$i"; i=$((i + 1)); done; test "$i" -gt 0; echo "Concatenated $i part(s), $(stat -c%s work/video.mp4) bytes"
           if [ -n "$THUMB_URL" ]; then
             curl -fL --retry 5 --retry-delay 5 -o work/thumb.jpg "$THUMB_URL" || echo "thumbnail download failed, continuing without it"
           fi
@@ -69,7 +69,7 @@ jobs:
           chat_id = os.environ["CHAT_ID"]
           caption = os.environ.get("CAPTION", "")
           video = "work/video.mp4"
-          filename = os.environ.get("FILENAME") or os.path.basename(unquote(urlparse(os.environ.get("VIDEO_URL", "")).path)) or "video.mp4"
+          filename = os.environ.get("FILENAME") or os.path.basename(unquote(urlparse(os.environ.get("VIDEO_URL", "").split(",")[0].strip()).path)) or "video.mp4"
           if not filename.lower().endswith(".mp4"):
               filename += ".mp4"
           print("sending", filename, os.path.getsize(video), "bytes to chat", chat_id)
