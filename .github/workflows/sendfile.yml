@@ -1,0 +1,150 @@
+name: sendfile
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Video URL to download and send"
+        required: true
+        type: string
+      thumb_url:
+        description: "Thumbnail / cover image URL (optional)"
+        required: false
+        default: ""
+        type: string
+      caption:
+        description: "Caption"
+        required: false
+        default: "ပြီးပြီ ✓"
+        type: string
+      chat_id:
+        description: "Telegram chat ID"
+        required: true
+        default: "6404771660"
+        type: string
+      filename:
+        description: "File name to send as (optional, defaults to URL name)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download video and thumbnail
+        env:
+          VIDEO_URL: ${{ inputs.video_url }}
+          THUMB_URL: ${{ inputs.thumb_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          curl -fL --retry 5 --retry-delay 5 -o work/video.mp4 "$VIDEO_URL"
+          if [ -n "$THUMB_URL" ]; then
+            curl -fL --retry 5 --retry-delay 5 -o work/thumb.jpg "$THUMB_URL" || echo "thumbnail download failed, continuing without it"
+          fi
+          ls -lh work/
+          test -s work/video.mp4
+
+      - name: Install Python deps
+        run: pip install -q requests pillow
+
+      - name: Send video to Telegram via local Bot API
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          CAPTION: ${{ inputs.caption }}
+          FILENAME: ${{ inputs.filename }}
+          VIDEO_URL: ${{ inputs.video_url }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys, time
+          from urllib.parse import urlparse, unquote
+          import requests
+
+          token = os.environ["BOT_TOKEN"]
+          chat_id = os.environ["CHAT_ID"]
+          caption = os.environ.get("CAPTION", "")
+          video = "work/video.mp4"
+          filename = os.environ.get("FILENAME") or os.path.basename(unquote(urlparse(os.environ.get("VIDEO_URL", "")).path)) or "video.mp4"
+          if not filename.lower().endswith(".mp4"):
+              filename += ".mp4"
+          print("sending", filename, os.path.getsize(video), "bytes to chat", chat_id)
+
+          subprocess.run(["docker", "run", "-d", "--name", "tgapi", "-p", "8081:8081",
+                          "-e", "TELEGRAM_API_ID=" + os.environ["TG_API_ID"],
+                          "-e", "TELEGRAM_API_HASH=" + os.environ["TG_API_HASH"],
+                          "-e", "TELEGRAM_LOCAL=1",
+                          "aiogram/telegram-bot-api:latest"], check=True)
+          base = "http://127.0.0.1:8081/bot" + token
+          ready = False
+          for _ in range(90):
+              try:
+                  r = requests.get(base + "/getMe", timeout=5)
+                  if r.ok and r.json().get("ok"):
+                      ready = True
+                      break
+              except Exception:
+                  pass
+              time.sleep(2)
+          if not ready:
+              subprocess.run(["docker", "logs", "tgapi"])
+              raise SystemExit("local Bot API server did not become ready")
+          print("local Bot API ready")
+
+          cover = thumb = None
+          if os.path.exists("work/thumb.jpg") and os.path.getsize("work/thumb.jpg") > 0:
+              try:
+                  from PIL import Image
+                  im = Image.open("work/thumb.jpg").convert("RGB")
+                  im.save("work/cover.jpg", "JPEG", quality=90)
+                  small = im.copy()
+                  small.thumbnail((320, 320))
+                  small.save("work/thumb_small.jpg", "JPEG", quality=85)
+                  cover, thumb = "work/cover.jpg", "work/thumb_small.jpg"
+                  print("cover", im.size, "thumbnail", small.size)
+              except Exception as e:
+                  print("thumbnail prep failed:", e)
+
+          data = {"chat_id": chat_id, "caption": caption, "supports_streaming": "true"}
+          try:
+              out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                             "-show_entries", "stream=width,height:format=duration",
+                                             "-of", "json", video], text=True, timeout=60)
+              probe = json.loads(out)
+              stream = (probe.get("streams") or [{}])[0]
+              if stream.get("width"):
+                  data["width"] = str(stream["width"])
+              if stream.get("height"):
+                  data["height"] = str(stream["height"])
+              duration = (probe.get("format") or {}).get("duration")
+              if duration:
+                  data["duration"] = str(int(float(duration)))
+              print("probe", data.get("width"), data.get("height"), data.get("duration"))
+          except Exception as e:
+              print("ffprobe skipped:", e)
+
+          attempts = [("sendVideo", "video", True), ("sendVideo", "video", False), ("sendDocument", "document", False)]
+          last = ""
+          for method, field, use_cover in attempts:
+              files = {field: (filename, open(video, "rb"), "video/mp4")}
+              if use_cover and cover:
+                  files["cover"] = ("cover.jpg", open(cover, "rb"), "image/jpeg")
+              if thumb:
+                  files["thumbnail"] = ("thumb.jpg", open(thumb, "rb"), "image/jpeg")
+              r = requests.post(base + "/" + method, data=data, files=files, timeout=(30, 3600))
+              print(method, "cover" if use_cover else "", r.status_code, r.text[:500])
+              try:
+                  body = r.json()
+              except Exception:
+                  body = {}
+              if r.ok and body.get("ok"):
+                  msg = body.get("result") or {}
+                  print("SENT message_id", msg.get("message_id"), "chat", (msg.get("chat") or {}).get("id"))
+                  sys.exit(0)
+              last = r.text[:500]
+          raise SystemExit("send failed: " + last)
+          PY
