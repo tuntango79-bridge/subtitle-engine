@@ -23,6 +23,11 @@ filter/encode shape is duplicated here).
 """
 import json, os, pathlib, subprocess, sys, urllib.request, zipfile
 
+# Dynamic centered 9:16 crop: derive size from actual frame dims
+# (post-SAR/rotation) instead of probed cw/ch, which can exceed the
+# frame and make ffmpeg exit 234. Even dims; x/y default to centered.
+CROP_9_16 = "crop='trunc(min(iw,ih*9/16)/2)*2':'trunc(min(ih,iw*16/9)/2)*2'"
+
 
 
 
@@ -44,7 +49,7 @@ def build_cmd(man, source, png_dir, out):
     W, H = plan["W"], plan["H"]
     fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
           ":flags=lanczos,setsar=1,"
-          f"crop={plan['cw']}:{plan['ch']}:{plan['cx']}:{plan['cy']},"
+          f"{CROP_9_16},"
           f"scale={W}:{H}:flags=lanczos,"
           "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
     base = "[v0]"
