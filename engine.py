@@ -35,6 +35,11 @@ import pathlib
 
 import requests
 
+# Dynamic centered 9:16 crop: derive size from actual frame dims
+# (post-SAR/rotation) instead of probed cw/ch, which can exceed the
+# frame and make ffmpeg exit 234. Even dims; x/y default to centered.
+CROP_9_16 = "crop='trunc(min(iw,ih*9/16)/2)*2':'trunc(min(ih,iw*16/9)/2)*2'"
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
