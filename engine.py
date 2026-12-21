@@ -1056,7 +1056,7 @@ def make_preview(video, out, duration=None, start=0):
     cmd += ["-i", str(video),
             "-vf", "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
                    ":flags=lanczos,setsar=1,"
-                   f"crop={cw}:{ch}:{cx}:{cy},scale=480:854"
+                   f"{CROP_9_16},scale=480:854"
                    ":flags=lanczos,setsar=1",
            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
            "-maxrate", "800k", "-bufsize", "1600k"]
@@ -2753,7 +2753,7 @@ def render(video, segs, cfg, duration, cb):
             inputs += ["-i", str(logo_png)]
         fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
               ":flags=lanczos,setsar=1,"
-              f"crop={cw}:{ch}:{cx}:{cy},scale={W}:{H}:flags=lanczos,"
+              f"{CROP_9_16},scale={W}:{H}:flags=lanczos,"
               "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
         base = "[v0]"
         # Blur ON = band present the whole film, start to end
