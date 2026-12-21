@@ -48,7 +48,7 @@ jobs:
           test -s work/video.mp4
 
       - name: Install Python deps
-        run: pip install -q requests pillow
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg && pip install -q requests pillow
 
       - name: Send video to Telegram via local Bot API
         env:
