@@ -4168,7 +4168,12 @@ def _clean_segs(segs, fix_timing=False):
     fix_timing=True (DRAFT only): merge short fragments and
     enforce a readable minimum duration into the following gap.
     Render/export keeps fix_timing=False so the user's own edits
-    are never merged or retimed behind their back."""
+    are never merged or retimed behind their back — including NO
+    word-count duration cap: cue ends there are speech-anchored,
+    and capping truncated a 4.8s cue to 2.45s while speech and
+    hardsub continued (job 08884cb71b, cue 1746.58-1751.38,
+    found 2026-12-23). Draft keeps the cap so cues do not linger
+    far into silence."""
     segs = [dict(s) for s in segs if (s.get("my") or "").strip()]
     segs.sort(key=lambda s: (s["start"], s["end"]))
     out, seen = [], set()
@@ -4180,7 +4185,14 @@ def _clean_segs(segs, fix_timing=False):
         out.append(s)
     if fix_timing:
         out = _merge_short_segs(out)
-    out = _cap_overlaps(_cap_duration(out))
+        out = _cap_duration(out)
+    else:
+        # Export: keep the 0.4s readability floor only; never
+        # shorten a speech-anchored end.
+        for s in out:
+            if s["end"] < s["start"] + 0.4:
+                s["end"] = round(s["start"] + 0.4, 3)
+    out = _cap_overlaps(out)
     if fix_timing:
         out = _enforce_min_duration(out)
     out = _cap_overlaps(out)
