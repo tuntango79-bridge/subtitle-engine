@@ -24,9 +24,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: ensure ffmpeg
+        timeout-minutes: 10
         run: |
           if ! command -v ffmpeg >/dev/null; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+            # No apt-get update first: it was the 14-20min stall on
+            # 2026-12-22 (parts 34/38 then hit deleted bundles).
+            # The runner image's apt lists are usually fresh enough;
+            # fall back to update only if the install fails.
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg \
+              || (sudo apt-get update -qq \
+                  && sudo apt-get install -y -qq \
+                       --no-install-recommends ffmpeg)
           fi
           ffmpeg -version | head -1
       - name: render part
