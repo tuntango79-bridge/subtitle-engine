@@ -40,14 +40,14 @@ def build_cmd(man, source, png_dir, out):
     # while audio stopped at the span (silent/repeated export parts,
     # 2026-12-22). Output -t in cmd below caps both streams.
     inputs += ["-ss", str(w0), "-i", str(source)]
-    # Subtitles arrive as ONE 5fps transparent track sequence
+    # Subtitles arrive as ONE 10fps transparent track sequence
     # (pngs/track/f%04d.png) for a single overlay: per-cue overlay
     # chains silently drop cues partway through a part (job
     # 08884cb71b parts 1/11/22/28). In sync with engine.render.
     track = pathlib.Path(png_dir) / "track" / "f%04d.png"
     has_track = (pathlib.Path(png_dir) / "track").is_dir()
     if has_track:
-        inputs += ["-framerate", "5", "-i", str(track)]
+        inputs += ["-framerate", "10", "-i", str(track)]
     if man.get("logo"):
         inputs += ["-loop", "1", "-framerate", "1",
                    "-t", str(w1 - w0),

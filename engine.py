@@ -2776,10 +2776,16 @@ def _render_plan(video, cfg):
             "audio": has_audio(video)}
 
 
-def _concat_parts(parts, out_path):
+def _concat_parts(parts, out_path, spans=None):
     """Concat rendered parts (stream copy + faststart). Shared by the
     local window render and the matrix render so both produce the
-    exact same container."""
+    exact same container. `spans` = intended span per part: written
+    as concat-demuxer `duration` directives so each part starts at
+    its exact timeline offset. Without them the demuxer shifts by
+    each part's CONTAINER duration (~59.040s for a 59.018s span:
+    frame/AAC rounding), accumulating ~0.02s/part — by part 29 of
+    job 08884cb71b subtitles sat ~0.8s late in the output while
+    every part file was internally correct (2026-12-23)."""
     if len(parts) == 1:
         pathlib.Path(parts[0]).replace(out_path)
         return out_path
@@ -2787,9 +2793,12 @@ def _concat_parts(parts, out_path):
     # Absolute paths: local parts live in WORK but matrix parts in
     # WORK/render_parts — basenames would resolve against the list
     # file's directory and miss the matrix parts.
-    lst.write_text("".join(
-        f"file '{pathlib.Path(p).resolve()}'\n" for p in parts),
-        encoding="utf-8")
+    lines = []
+    for i, p in enumerate(parts):
+        lines.append(f"file '{pathlib.Path(p).resolve()}'\n")
+        if spans and i < len(spans) and spans[i]:
+            lines.append(f"duration {float(spans[i]):.3f}\n")
+    lst.write_text("".join(lines), encoding="utf-8")
     # WORK is a relative path ("job"): absolute args, no cwd —
     # relative args + cwd="job" made ffmpeg look for
     # job/job/concat.txt and die after the whole render (run #74).
@@ -2911,8 +2920,8 @@ def _verify_part_overlays(part_path, cues, plan, label="part",
         frame.unlink(missing_ok=True)
 
 
-def _subtitle_track(cues_rel, span, track_dir, fps=5):
-    """Render cues as ONE transparent frame sequence (5fps) for a
+def _subtitle_track(cues_rel, span, track_dir, fps=10):
+    """Render cues as ONE transparent frame sequence (10fps) for a
     single overlay. Chaining one overlay per cue PNG silently drops
     cues partway through a part (job 08884cb71b parts 1/11/22/28:
     cues missing from ~34s into 59s parts, identical every retry;
@@ -2942,7 +2951,10 @@ def _subtitle_track(cues_rel, span, track_dir, fps=5):
         tt = k / fps
         frame = blank
         for c, s, e in canvases:
-            if s <= tt < e:
+            # Frame k displays over [tt, tt+1/fps): show the cue if
+            # that interval overlaps [s, e). Point-sampling tt alone
+            # delayed cues up to 1/fps past their start.
+            if s < tt + 1 / fps and e > tt:
                 frame = c
                 break
         frame.save(track_dir / f"f{k:04d}.png")
@@ -3086,7 +3098,10 @@ def render(video, segs, cfg, duration, cb):
             for fut in futs:
                 fut.cancel()
             raise
-    return _concat_parts(parts, WORK / "output.mp4")
+    return _concat_parts(
+        parts, WORK / "output.mp4",
+        spans=[min(duration, (wi + 1) * WIN) - wi * WIN
+               for wi in range(nwin)])
 
 
 # ------------------------------------------------------------------ srt
@@ -3481,7 +3496,8 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                   f"{duration:.1f}s", flush=True)
             return None
         cb(0.95)
-        out = _concat_parts(local, WORK / "output.mp4")
+        out = _concat_parts(local, WORK / "output.mp4",
+                            spans=[w1 - w0 for w0, w1 in parts])
         print(f"render matrix done: {len(parts)} parts, "
               f"{total:.1f}s", flush=True)
         # Success cleanup: token-scoped bundles/parts so the
