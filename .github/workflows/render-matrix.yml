@@ -23,20 +23,33 @@ jobs:
         part: ${{ fromJSON(inputs.parts) }}
     steps:
       - uses: actions/checkout@v4
+      # Static ffmpeg, cached: apt install stalled 14-20min and
+      # timed out at 10min on some runners (2026-12-22, parts
+      # 9/22/16 never rendered). A static tarball download is
+      # ~80MB from one host and cache hits skip it entirely.
+      - name: cache ffmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ffmpeg-static
+          key: ffmpeg-static-amd64-v1
       - name: ensure ffmpeg
         timeout-minutes: 10
         run: |
-          if ! command -v ffmpeg >/dev/null; then
-            # No apt-get update first: it was the 14-20min stall on
-            # 2026-12-22 (parts 34/38 then hit deleted bundles).
-            # The runner image's apt lists are usually fresh enough;
-            # fall back to update only if the install fails.
-            sudo apt-get install -y -qq --no-install-recommends ffmpeg \
-              || (sudo apt-get update -qq \
-                  && sudo apt-get install -y -qq \
-                       --no-install-recommends ffmpeg)
+          if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
+            ffmpeg -version | head -1
+            exit 0
           fi
-          ffmpeg -version | head -1
+          if [ ! -x ~/.ffmpeg-static/ffmpeg ]; then
+            mkdir -p ~/.ffmpeg-static
+            curl -fsSL --retry 5 --retry-delay 5 \
+              https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz \
+              -o /tmp/ffmpeg.tar.xz
+            tar -xJf /tmp/ffmpeg.tar.xz -C ~/.ffmpeg-static \
+              --strip-components=1
+          fi
+          echo "$HOME/.ffmpeg-static" >> "$GITHUB_PATH"
+          ~/.ffmpeg-static/ffmpeg -version | head -1
       - name: render part
         env:
           GH_REPO: ${{ github.repository }}
@@ -46,4 +59,19 @@ jobs:
       - name: upload part
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "job-${{ inputs.job_id }}" "render_part_${{ inputs.token }}_${{ matrix.part }}.mp4" --clobber
+        run: |
+          # Retry with backoff: a single HTTP 408 upload timeout
+          # killed a rendered part on 2026-12-22 (part 17).
+          f="render_part_${{ inputs.token }}_${{ matrix.part }}.mp4"
+          delay=10
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "job-${{ inputs.job_id }}" "$f" --clobber; then
+              echo "uploaded $f (attempt $attempt)"
+              exit 0
+            fi
+            echo "upload attempt $attempt failed, retry in ${delay}s"
+            sleep "$delay"
+            delay=$((delay * 2))
+          done
+          echo "upload failed after 5 attempts"
+          exit 1
