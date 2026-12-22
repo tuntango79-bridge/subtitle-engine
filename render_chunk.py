@@ -40,10 +40,18 @@ def build_cmd(man, source, png_dir, out):
     # while audio stopped at the span (silent/repeated export parts,
     # 2026-12-22). Output -t in cmd below caps both streams.
     inputs += ["-ss", str(w0), "-i", str(source)]
-    for c in man["cues"]:
-        inputs += ["-i", str(pathlib.Path(png_dir) / c["png"])]
+    # Subtitles arrive as ONE 5fps transparent track sequence
+    # (pngs/track/f%04d.png) for a single overlay: per-cue overlay
+    # chains silently drop cues partway through a part (job
+    # 08884cb71b parts 1/11/22/28). In sync with engine.render.
+    track = pathlib.Path(png_dir) / "track" / "f%04d.png"
+    has_track = (pathlib.Path(png_dir) / "track").is_dir()
+    if has_track:
+        inputs += ["-framerate", "5", "-i", str(track)]
     if man.get("logo"):
-        inputs += ["-i", str(pathlib.Path(png_dir) / man["logo"])]
+        inputs += ["-loop", "1", "-framerate", "1",
+                   "-t", str(w1 - w0),
+                   "-i", str(pathlib.Path(png_dir) / man["logo"])]
     W, H = plan["W"], plan["H"]
     # Dynamic 9:16 crop from actual decoded size (rotation/SAR-safe;
     # probed cw/ch can exceed the real frame -> exit 234). Must stay
@@ -66,14 +74,14 @@ def build_cmd(man, source, png_dir, out):
         fc.append(f"[ba][blur]overlay={plan['bx']}:{plan['by']}[vb]")
         base = "[vb]"
     band_cy = plan["band_cy"]
-    for j, c in enumerate(man["cues"]):
-        out_lbl = f"[s{j}]"
-        fc.append(f"{base}[{j + 1}:v]overlay=(W-w)/2:{band_cy}-h/2:"
-                  f"enable='between(t,{max(0.0, c['start']):.3f},"
-                  f"{c['end']:.3f})'{out_lbl}")
-        base = out_lbl
+    idx = 1
+    if has_track:
+        fc.append(f"{base}[{idx}:v]overlay=(W-w)/2:"
+                  f"{band_cy}-h/2[vsub]")
+        base = "[vsub]"
+        idx += 1
     if man.get("logo"):
-        fc.append(f"{base}[{len(man['cues']) + 1}:v]overlay="
+        fc.append(f"{base}[{idx}:v]overlay="
                   f"{plan.get('logo_x', 0)}:{plan.get('logo_y', 0)}"
                   "[vlogo]")
         base = "[vlogo]"

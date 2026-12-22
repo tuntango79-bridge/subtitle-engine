@@ -2834,55 +2834,74 @@ def _verify_part_overlays(part_path, cues, plan, label="part",
         span_cues = full
     if not span_cues:
         return True
-    png_path, s, e = max(span_cues, key=lambda c: c[1])
-    frame = pathlib.Path(str(part_path) + ".vframe.png")
+    # Check TWO cues: the latest fully-inside cue (catches the
+    # overlay chain dying partway through the part — the original
+    # defect) and a middle cue (confirmation the part rendered at
+    # all; distinguishes chain-death from a wholly bad part in the
+    # log). Both must pass: a middle-only pass with the latest
+    # missing is exactly the silent-truncation defect and must
+    # never ship (2026-12-22 parts 1/11/22/28: middle cues fine,
+    # latest cue mask 0.04-0.38, overlays truly gone from ~34s in;
+    # root fix is the 1fps PNG loop in render/render_chunk).
+    ordered = sorted(span_cues, key=lambda c: c[1])
+    checks = [ordered[-1]]
+    if len(ordered) >= 3:
+        checks.append(ordered[len(ordered) // 2])
+    # Unique frame file per call: parallel local windows must never
+    # share/overwrite each other's verify frame.
+    import threading
+    frame = pathlib.Path(
+        f"{part_path}.vframe.{threading.get_ident()}.png")
     try:
         from PIL import Image
-        cue = Image.open(png_path).convert("RGBA")
         W, H = plan["W"], plan["H"]
-        x0 = (W - cue.width) // 2
-        y0 = plan["band_cy"] - cue.height // 2
-        cp = cue.load()
-        step = max(1, cue.width // 200)
-        mask = [(xx, yy, cp[xx, yy][:3])
-                for yy in range(0, cue.height, step)
-                for xx in range(0, cue.width, step)
-                if cp[xx, yy][3] >= 200
-                and 0 <= x0 + xx < W and 0 <= y0 + yy < H]
-        # Sample up to 3 instants inside the cue and keep the best:
-        # a single midpoint frame can land on a cut/compression
-        # artifact and false-fail a good window (2026-12-22 local
-        # fallback died on window 2/43 mask-match 0.00 after
-        # rendering all 43 windows). A truly missing overlay scores
-        # ~0 at every instant, so the no-ship gate stays intact.
-        lo = max(0.1, s + 0.15)
-        hi = e - 0.15
-        if span is not None:
-            hi = min(hi, span - 0.1)
-        times = sorted({round(min(max(t, lo), max(lo, hi)), 3)
-                        for t in ((s + e) / 2, lo, hi)})
-        best = 0.0
-        for mid in times:
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
-                            "-ss", f"{mid:.3f}", "-i", str(part_path),
-                            "-frames:v", "1", str(frame)],
-                           check=True, timeout=120)
-            fr = Image.open(frame).convert("RGB")
-            if fr.size != (W, H):
-                fr = fr.resize((W, H))
-            fp = fr.load()
-            hit = sum(1 for xx, yy, (r, g, b) in mask
-                      if abs(fp[x0 + xx, y0 + yy][0] - r)
-                      + abs(fp[x0 + xx, y0 + yy][1] - g)
-                      + abs(fp[x0 + xx, y0 + yy][2] - b) < 160)
-            frac = hit / len(mask) if mask else 1.0
-            best = max(best, frac)
-            print(f"overlay verify {label}: cue@{mid:.1f}s "
-                  f"mask-match {frac:.2f} ({hit}/{len(mask)})",
-                  flush=True)
-            if best >= 0.45:
-                break
-        return best >= 0.45
+
+        def cue_best(png_path, s, e):
+            cue = Image.open(png_path).convert("RGBA")
+            x0 = (W - cue.width) // 2
+            y0 = plan["band_cy"] - cue.height // 2
+            cp = cue.load()
+            step = max(1, cue.width // 200)
+            mask = [(xx, yy, cp[xx, yy][:3])
+                    for yy in range(0, cue.height, step)
+                    for xx in range(0, cue.width, step)
+                    if cp[xx, yy][3] >= 200
+                    and 0 <= x0 + xx < W and 0 <= y0 + yy < H]
+            # Sample up to 3 instants inside the cue, keep best: a
+            # single frame can land on a cut/artifact. A truly
+            # missing overlay scores ~0 at every instant.
+            lo = max(0.1, s + 0.15)
+            hi = e - 0.15
+            if span is not None:
+                hi = min(hi, span - 0.1)
+            times = sorted({round(min(max(tt, lo), max(lo, hi)), 3)
+                            for tt in ((s + e) / 2, lo, hi)})
+            best = 0.0
+            for mid in times:
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+                                "-ss", f"{mid:.3f}", "-i",
+                                str(part_path), "-frames:v", "1",
+                                str(frame)], check=True, timeout=120)
+                fr = Image.open(frame).convert("RGB")
+                if fr.size != (W, H):
+                    fr = fr.resize((W, H))
+                fp = fr.load()
+                hit = sum(
+                    1 for xx, yy, (r, g, b) in mask
+                    if abs(fp[x0 + xx, y0 + yy][0] - r)
+                    + abs(fp[x0 + xx, y0 + yy][1] - g)
+                    + abs(fp[x0 + xx, y0 + yy][2] - b) < 160)
+                frac = hit / len(mask) if mask else 1.0
+                best = max(best, frac)
+                print(f"overlay verify {label}: cue@{mid:.1f}s "
+                      f"mask-match {frac:.2f} ({hit}/{len(mask)})",
+                      flush=True)
+                if best >= 0.45:
+                    break
+            return best
+
+        return all(cue_best(p_, s_, e_) >= 0.45
+                   for p_, s_, e_ in checks)
     except Exception as ex:
         # A broken checker must not kill a good render; the short
         # windows are the primary fix, this gate is the backstop.
@@ -2890,6 +2909,44 @@ def _verify_part_overlays(part_path, cues, plan, label="part",
         return True
     finally:
         frame.unlink(missing_ok=True)
+
+
+def _subtitle_track(cues_rel, span, track_dir, fps=5):
+    """Render cues as ONE transparent frame sequence (5fps) for a
+    single overlay. Chaining one overlay per cue PNG silently drops
+    cues partway through a part (job 08884cb71b parts 1/11/22/28:
+    cues missing from ~34s into 59s parts, identical every retry;
+    single-frame and 1fps-loop inputs both affected, some cues
+    dropped while later ones returned). One image2 sequence + one
+    overlay reproduced every cue locally and rendered faster.
+    `cues_rel` = [(png_path, rel_start, rel_end)]. Returns
+    (pattern_path, fps) or (None, fps) when no cues."""
+    if not cues_rel:
+        return None, fps
+    from PIL import Image
+    track_dir = pathlib.Path(track_dir)
+    track_dir.mkdir(parents=True, exist_ok=True)
+    ims = [(Image.open(p).convert("RGBA"), s, e)
+           for p, s, e in cues_rel]
+    W = max(im.width for im, _, _ in ims)
+    H = max(im.height for im, _, _ in ims)
+    canvases = []
+    for im, s, e in ims:
+        c = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        c.alpha_composite(im, ((W - im.width) // 2,
+                               (H - im.height) // 2))
+        canvases.append((c, s, e))
+    blank = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    n = int(span * fps) + 1
+    for k in range(n):
+        tt = k / fps
+        frame = blank
+        for c, s, e in canvases:
+            if s <= tt < e:
+                frame = c
+                break
+        frame.save(track_dir / f"f{k:04d}.png")
+    return track_dir / "f%04d.png", fps
 
 
 def render(video, segs, cfg, duration, cb):
@@ -2945,11 +3002,17 @@ def render(video, segs, cfg, duration, cb):
                     if e > w0 and s < w1]
         # No input -t (see make_preview): output -t below caps both
         # streams at the window span.
+        # Subtitles as ONE 5fps transparent track + one overlay
+        # (per-cue overlay chains silently drop cues — see
+        # _subtitle_track). Logo looped 1fps bounded by -t span.
+        track, track_fps = _subtitle_track(
+            win_pngs, w1 - w0, WORK / "pngs" / f"track_{wi:03d}")
         inputs = ["-ss", str(w0), "-i", str(video)]
-        for p, _, _ in win_pngs:
-            inputs += ["-i", str(p)]
+        if track:
+            inputs += ["-framerate", str(track_fps), "-i", str(track)]
         if logo_png:
-            inputs += ["-i", str(logo_png)]
+            inputs += ["-loop", "1", "-framerate", "1",
+                       "-t", str(w1 - w0), "-i", str(logo_png)]
         fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
               ":flags=lanczos,setsar=1,"
               f"{CROP_9_16},scale={W}:{H}:flags=lanczos,"
@@ -2963,13 +3026,14 @@ def render(video, segs, cfg, duration, cb):
                       f"boxblur={plan['blur_r']}:2[blur]")
             fc.append(f"[ba][blur]overlay={bx}:{by}[vb]")
             base = "[vb]"
-        for j, (p, s, e) in enumerate(win_pngs):
-            out = f"[s{j}]"
-            fc.append(f"{base}[{j + 1}:v]overlay=(W-w)/2:{band_cy}-h/2:"
-                      f"enable='between(t,{max(0.0, s):.3f},{e:.3f})'{out}")
-            base = out
+        idx = 1
+        if track:
+            fc.append(f"{base}[{idx}:v]overlay=(W-w)/2:"
+                      f"{band_cy}-h/2[vsub]")
+            base = "[vsub]"
+            idx += 1
         if logo_png:
-            fc.append(f"{base}[{len(win_pngs) + 1}:v]overlay="
+            fc.append(f"{base}[{idx}:v]overlay="
                       f"{plan['logo_x']}:{plan['logo_y']}[vlogo]")
             base = "[vlogo]"
         vol = plan.get("volume", 1.0)
@@ -3220,8 +3284,17 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name,
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("manifest.json",
                        json.dumps(man, ensure_ascii=False))
-            for c in man["cues"]:
-                z.write(WORK / "pngs" / c["png"], f"pngs/{c['png']}")
+            # Ship the 5fps subtitle track frames (one overlay on
+            # the runner; per-cue chains drop cues — see
+            # _subtitle_track). Cue PNGs stay local for verify.
+            cues_rel = [(WORK / "pngs" / c["png"],
+                         c["start"], c["end"]) for c in man["cues"]]
+            track, _fps = _subtitle_track(
+                cues_rel, w1 - w0,
+                bdir / f"track_{token}_{i}")
+            if track:
+                for f in sorted(track.parent.glob("f*.png")):
+                    z.write(f, f"pngs/track/{f.name}")
             if logo_png:
                 z.write(logo_png, "pngs/logo.png")
         bundles.append(zp)
