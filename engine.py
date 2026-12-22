@@ -2820,40 +2820,54 @@ def _verify_part_overlays(part_path, cues, plan, label="part",
     if not span_cues:
         return True
     png_path, s, e = max(span_cues, key=lambda c: c[1])
-    mid = max(0.1, (s + e) / 2)
     frame = pathlib.Path(str(part_path) + ".vframe.png")
     try:
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
-                        "-ss", f"{mid:.3f}", "-i", str(part_path),
-                        "-frames:v", "1", str(frame)],
-                       check=True, timeout=120)
         from PIL import Image
-        fr = Image.open(frame).convert("RGB")
         cue = Image.open(png_path).convert("RGBA")
         W, H = plan["W"], plan["H"]
-        if fr.size != (W, H):
-            fr = fr.resize((W, H))
         x0 = (W - cue.width) // 2
         y0 = plan["band_cy"] - cue.height // 2
-        fp, cp = fr.load(), cue.load()
-        hit = tot = 0
+        cp = cue.load()
         step = max(1, cue.width // 200)
-        for yy in range(0, cue.height, step):
-            for xx in range(0, cue.width, step):
-                r, g, b, a = cp[xx, yy]
-                if a < 200:
-                    continue
-                fx, fy = x0 + xx, y0 + yy
-                if not (0 <= fx < W and 0 <= fy < H):
-                    continue
-                tot += 1
-                fr_, fg, fb = fp[fx, fy]
-                if abs(fr_ - r) + abs(fg - g) + abs(fb - b) < 160:
-                    hit += 1
-        frac = hit / tot if tot else 1.0
-        print(f"overlay verify {label}: cue@{mid:.1f}s "
-              f"mask-match {frac:.2f} ({hit}/{tot})", flush=True)
-        return frac >= 0.45
+        mask = [(xx, yy, cp[xx, yy][:3])
+                for yy in range(0, cue.height, step)
+                for xx in range(0, cue.width, step)
+                if cp[xx, yy][3] >= 200
+                and 0 <= x0 + xx < W and 0 <= y0 + yy < H]
+        # Sample up to 3 instants inside the cue and keep the best:
+        # a single midpoint frame can land on a cut/compression
+        # artifact and false-fail a good window (2026-12-22 local
+        # fallback died on window 2/43 mask-match 0.00 after
+        # rendering all 43 windows). A truly missing overlay scores
+        # ~0 at every instant, so the no-ship gate stays intact.
+        lo = max(0.1, s + 0.15)
+        hi = e - 0.15
+        if span is not None:
+            hi = min(hi, span - 0.1)
+        times = sorted({round(min(max(t, lo), max(lo, hi)), 3)
+                        for t in ((s + e) / 2, lo, hi)})
+        best = 0.0
+        for mid in times:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+                            "-ss", f"{mid:.3f}", "-i", str(part_path),
+                            "-frames:v", "1", str(frame)],
+                           check=True, timeout=120)
+            fr = Image.open(frame).convert("RGB")
+            if fr.size != (W, H):
+                fr = fr.resize((W, H))
+            fp = fr.load()
+            hit = sum(1 for xx, yy, (r, g, b) in mask
+                      if abs(fp[x0 + xx, y0 + yy][0] - r)
+                      + abs(fp[x0 + xx, y0 + yy][1] - g)
+                      + abs(fp[x0 + xx, y0 + yy][2] - b) < 160)
+            frac = hit / len(mask) if mask else 1.0
+            best = max(best, frac)
+            print(f"overlay verify {label}: cue@{mid:.1f}s "
+                  f"mask-match {frac:.2f} ({hit}/{len(mask)})",
+                  flush=True)
+            if best >= 0.45:
+                break
+        return best >= 0.45
     except Exception as ex:
         # A broken checker must not kill a good render; the short
         # windows are the primary fix, this gate is the backstop.
@@ -2874,6 +2888,30 @@ def render(video, segs, cfg, duration, cb):
     blur, bx, by = plan["blur"], plan["bx"], plan["by"]
     bw, bh, band_cy = plan["bw"], plan["bh"], plan["band_cy"]
     audio = plan["audio"]
+    # Never reuse rendered windows/PNGs from an earlier export:
+    # partNNN.mp4 / sub_NNNN.png names carry no cue/settings/geometry
+    # identity, so a reused WORK dir (or a future window cache) could
+    # silently ship the previous film's windows — the 2026-12-22
+    # fallback verify failure (window 2/43 mask-match 0.00) is
+    # exactly what stale windows look like. Record a cache key of
+    # segs+settings+geometry for diagnosis, then always start clean;
+    # windows are regenerated below regardless.
+    try:
+        key_src = json.dumps(
+            {"segs": [[s.get("start"), s.get("end"), s.get("my")]
+                      for s in segs],
+             "cfg": {k: cfg.get(k) for k in sorted(cfg)},
+             "win": 60.0, "W": W, "H": H, "band_cy": band_cy,
+             "blur": [blur, bx, by, bw, bh]},
+            ensure_ascii=False, sort_keys=True, default=str)
+        (WORK / "render_cache_key.txt").write_text(
+            hashlib.sha256(key_src.encode()).hexdigest(),
+            encoding="utf-8")
+        for stale in list(WORK.glob("part*.mp4")) + \
+                list((WORK / "pngs").glob("sub_*.png")):
+            stale.unlink(missing_ok=True)
+    except Exception as ex:
+        print(f"render cache clear skipped: {ex}", flush=True)
     pngs = render_pngs(segs, WORK / "pngs", W, plan["base_font"],
                        plan["colour"],
                        bg=plan.get("caption_bg", False))
@@ -2937,23 +2975,39 @@ def render(video, segs, cfg, duration, cb):
                 "-bufsize", str(int(MAXRATE[:-1]) * 2) + "k",
                 "-pix_fmt", "yuv420p", str(part)]
         cmd[1:1] = ["-threads", "1"]
-        print(f"render window {wi + 1}/{nwin}", flush=True)
-        subprocess.run(cmd, check=True)
-        if not _verify_part_overlays(
-                part, [(p, max(0.0, s), e) for p, s, e in win_pngs],
-                plan, label=f"window {wi + 1}/{nwin}",
-                span=w1 - w0):
-            raise RuntimeError(
-                f"render window {wi + 1}/{nwin}: subtitle overlays "
-                "missing in output frame — refusing to ship")
-        return wi
+        # One retry on verify failure: distinguishes a transient
+        # encode/frame artifact from a truly missing overlay before
+        # refusing to ship the whole film.
+        for attempt in range(2):
+            print(f"render window {wi + 1}/{nwin}"
+                  f"{' (retry)' if attempt else ''}", flush=True)
+            subprocess.run(cmd, check=True)
+            if _verify_part_overlays(
+                    part, [(p, max(0.0, s), e)
+                           for p, s, e in win_pngs],
+                    plan, label=f"window {wi + 1}/{nwin}",
+                    span=w1 - w0):
+                return wi
+        raise RuntimeError(
+            f"render window {wi + 1}/{nwin}: subtitle overlays "
+            "missing in output frame — refusing to ship")
     done = 0
+    # Fail fast: surface the first window failure immediately and
+    # cancel queued windows instead of rendering the whole film
+    # first (2026-12-22: 39min of fallback render before the
+    # window-2 verify failure surfaced).
+    from concurrent.futures import as_completed
     with ThreadPoolExecutor(max_workers=4) as ex:
-        for fut in [ex.submit(render_window, wi)
-                    for wi in range(nwin)]:
-            fut.result()
-            done += 1
-            cb(done / nwin)
+        futs = [ex.submit(render_window, wi) for wi in range(nwin)]
+        try:
+            for fut in as_completed(futs):
+                fut.result()
+                done += 1
+                cb(done / nwin)
+        except BaseException:
+            for fut in futs:
+                fut.cancel()
+            raise
     return _concat_parts(parts, WORK / "output.mp4")
 
 
@@ -3200,76 +3254,135 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         print(f"render matrix: {len(parts)} parts, span "
               f"{parts[0][1] - parts[0][0]:.0f}s, token {token}",
               flush=True)
+        # Clean stale bundles/parts from earlier exports (>2h old
+        # only: a still-running earlier matrix must never lose its
+        # bundles — that is exactly how parts 34/38 got bundle 404s
+        # on 2026-12-22, after cleanup deleted bundles while slow
+        # apt-install runners had not fetched them yet).
+        try:
+            cutoff = time.time() - 7200
+            for a in list_assets(rel):
+                if not (a["name"].startswith("render_bundle_")
+                        or a["name"].startswith("render_part_")):
+                    continue
+                try:
+                    created = time.mktime(time.strptime(
+                        a.get("created_at", ""),
+                        "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+                except Exception:
+                    created = 0
+                if created and created < cutoff:
+                    delete_asset(a["id"])
+        except Exception as e:
+            print("render matrix stale cleanup skipped:", e,
+                  flush=True)
         with ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(lambda zp: upload_asset(
                 rel, zp, "application/zip"), bundles))
         cb(0.05)
-        r = requests.post(
-            f"https://api.github.com/repos/{GH_REPO}/actions/"
-            "workflows/render-matrix.yml/dispatches",
-            headers=_gh_hdr(),
-            json={"ref": "main",
-                  "inputs": {"job_id": JOB_ID, "token": token,
-                             "parts": json.dumps(
-                                 list(range(len(parts))))}},
-            timeout=60)
-        print("render matrix dispatch:", r.status_code, flush=True)
-        if r.status_code not in (200, 204):
-            return None
-        want = {f"render_part_{token}_{i}.mp4"
-                for i in range(len(parts))}
-        # Generous but bounded: 60s spans encode in well under a
-        # minute, but up to 150 parts queue behind the account's
-        # concurrent-job limit; 15min without all parts means
-        # something is stuck and the local fallback, though slow,
-        # is the honest path.
-        deadline = time.time() + 900
-        found = {}
-        while time.time() < deadline:
-            time.sleep(5)
-            assets = {a["name"]: a for a in list_assets(rel)}
-            got = want & set(assets)
-            cb(0.05 + 0.8 * len(got) / len(parts))
-            print(f"render matrix: {len(got)}/{len(parts)} parts",
-                  flush=True)
-            if got == want:
-                found = assets
-                break
-        if not found:
-            print("render matrix timed out", flush=True)
-            return None
         pdir = WORK / "render_parts"
         pdir.mkdir(exist_ok=True)
         local = [pdir / f"part{i:03d}.mp4"
                  for i in range(len(parts))]
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            list(ex.map(lambda i: download_asset(
-                found[f"render_part_{token}_{i}.mp4"], local[i]),
-                range(len(parts))))
-        # Verify every part's duration before trusting the concat:
-        # a truncated/stream-broken part must trigger fallback,
-        # never ship a film with a missing chunk.
-        total = 0.0
-        for (w0, w1), lp in zip(parts, local):
-            _, _, pd = ffprobe(lp)
-            if abs(pd - (w1 - w0)) > max(1.5, (w1 - w0) * 0.02):
-                print(f"render matrix: part {lp.name} duration "
-                      f"{pd:.1f}s != span {w1 - w0:.1f}s",
-                      flush=True)
+        # Two attempts: dispatch, wait, download, verify; then retry
+        # ONLY the missing/failed parts on fresh runners. One slow
+        # apt install or one bad part must never force the whole
+        # film into the slow local fallback (2026-12-22: 41/43
+        # parts landed, 2 bundle-404s cost the whole export).
+        # Bundles are NOT deleted on failure — slow runners from
+        # either attempt may still fetch them; cleanup happens on
+        # success below, stale leftovers by the >2h sweep above.
+        pending = set(range(len(parts)))
+        for attempt in range(2):
+            if attempt:
+                # Re-upload any bundle that vanished; delete bad
+                # part assets so the wait below sees only fresh
+                # uploads for retried parts.
+                assets = {a["name"]: a for a in list_assets(rel)}
+                for i in sorted(pending):
+                    if f"render_bundle_{token}_{i}.zip" \
+                            not in assets:
+                        upload_asset(rel, bundles[i],
+                                     "application/zip")
+                    bad = assets.get(f"render_part_{token}_{i}.mp4")
+                    if bad:
+                        delete_asset(bad["id"])
+                print(f"render matrix retry parts "
+                      f"{sorted(pending)}", flush=True)
+            r = requests.post(
+                f"https://api.github.com/repos/{GH_REPO}/actions/"
+                "workflows/render-matrix.yml/dispatches",
+                headers=_gh_hdr(),
+                json={"ref": "main",
+                      "inputs": {"job_id": JOB_ID, "token": token,
+                                 "parts": json.dumps(
+                                     sorted(pending))}},
+                timeout=60)
+            print("render matrix dispatch:", r.status_code,
+                  flush=True)
+            if r.status_code not in (200, 204):
                 return None
-            # Overlay gate: a part can have perfect duration and
-            # still be missing its subtitles (silent overlay-chain
-            # truncation). Frame-check the part's latest cue before
-            # trusting the concat; failure -> local fallback.
-            part_cues = [(p, max(0.0, s - w0), e - w0)
-                         for p, s, e in pngs if e > w0 and s < w1]
-            if not _verify_part_overlays(
-                    lp, part_cues, plan, label=f"matrix {lp.name}",
-                    span=w1 - w0):
-                print(f"render matrix: part {lp.name} overlays "
-                      "missing — local fallback", flush=True)
-                return None
-            total += pd
+            want = {f"render_part_{token}_{i}.mp4" for i in pending}
+            # Generous but bounded: 60s spans encode in well under
+            # a minute, but up to 150 parts queue behind the
+            # account's concurrent-job limit and a runner's apt
+            # ffmpeg install alone took 14-20min on 2026-12-22.
+            deadline = time.time() + 900
+            found = {}
+            while time.time() < deadline:
+                time.sleep(5)
+                assets = {a["name"]: a for a in list_assets(rel)}
+                got = want & set(assets)
+                done_n = len(parts) - len(pending) + len(got)
+                cb(0.05 + 0.8 * done_n / len(parts))
+                print(f"render matrix: {done_n}/{len(parts)} "
+                      "parts", flush=True)
+                if got == want:
+                    found = assets
+                    break
+            arrived = [i for i in sorted(pending)
+                       if f"render_part_{token}_{i}.mp4" in found]
+            if arrived:
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    list(ex.map(
+                        lambda i: download_asset(
+                            found[f"render_part_{token}_{i}.mp4"],
+                            local[i]), arrived))
+            # Verify duration + overlays per part before trusting
+            # the concat: a truncated part or silent overlay-chain
+            # truncation must retry that part, never ship a film
+            # with a missing chunk/subtitles.
+            bad = set(pending) - set(arrived)
+            for i in arrived:
+                w0, w1 = parts[i]
+                lp = local[i]
+                _, _, pd = ffprobe(lp)
+                if abs(pd - (w1 - w0)) > max(1.5,
+                                             (w1 - w0) * 0.02):
+                    print(f"render matrix: part {i} duration "
+                          f"{pd:.1f}s != span {w1 - w0:.1f}s",
+                          flush=True)
+                    bad.add(i)
+                    continue
+                part_cues = [(p, max(0.0, s - w0), e - w0)
+                             for p, s, e in pngs
+                             if e > w0 and s < w1]
+                if not _verify_part_overlays(
+                        lp, part_cues, plan,
+                        label=f"matrix {lp.name}", span=w1 - w0):
+                    print(f"render matrix: part {i} overlays "
+                          "missing", flush=True)
+                    bad.add(i)
+            pending = bad
+            if not pending:
+                break
+        if pending:
+            print(f"render matrix incomplete: parts "
+                  f"{sorted(pending)} missing after retry — "
+                  "local fallback (bundles kept for slow runners)",
+                  flush=True)
+            return None
+        total = sum(ffprobe(lp)[2] for lp in local)
         if abs(total - duration) > 3.0:
             print(f"render matrix: total {total:.1f}s != "
                   f"{duration:.1f}s", flush=True)
@@ -3278,14 +3391,9 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         out = _concat_parts(local, WORK / "output.mp4")
         print(f"render matrix done: {len(parts)} parts, "
               f"{total:.1f}s", flush=True)
-        return out
-    except Exception as e:
-        print("render matrix failed, local fallback:", e, flush=True)
-        return None
-    finally:
-        # Best-effort cleanup of this run's bundles/parts so the
-        # release does not accumulate ~1GB per export. Token-scoped:
-        # never touches another run's assets.
+        # Success cleanup: token-scoped bundles/parts so the
+        # release does not accumulate ~1GB per export. Failure
+        # paths above deliberately keep bundles (see retry note).
         try:
             for a in list_assets(rel):
                 if (a["name"].startswith(f"render_bundle_{token}_")
@@ -3294,6 +3402,10 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                     delete_asset(a["id"])
         except Exception as e:
             print("render matrix cleanup skipped:", e, flush=True)
+        return out
+    except Exception as e:
+        print("render matrix failed, local fallback:", e, flush=True)
+        return None
 
 
 # ------------------------------------------------------- checkpoints

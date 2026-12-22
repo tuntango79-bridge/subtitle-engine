@@ -160,7 +160,21 @@ def main():
             f"job-{job_id}")
     bundle = f"render_bundle_{token}_{part}.zip"
     print("fetch", f"{base}/{bundle}", flush=True)
-    urllib.request.urlretrieve(f"{base}/{bundle}", bundle)
+    # Retry with backoff: a slow runner (apt ffmpeg took 14-20min
+    # on 2026-12-22) can reach the fetch while the parent is
+    # re-uploading this bundle for a retry dispatch; a transient
+    # 404 must not kill the part.
+    import time, urllib.error
+    for attempt in range(6):
+        try:
+            urllib.request.urlretrieve(f"{base}/{bundle}", bundle)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 404 or attempt == 5:
+                raise
+            print(f"bundle 404, retry {attempt + 1}/5 in 20s",
+                  flush=True)
+            time.sleep(20)
     work = pathlib.Path(f"render_part_{part}_work")
     work.mkdir(exist_ok=True)
     with zipfile.ZipFile(bundle) as z:
