@@ -702,6 +702,54 @@ BROWSER_HEADERS = {
 }
 
 
+def _impersonated_get(url, headers, timeout=60):
+    """GET via curl_cffi Chrome impersonation (TLS/JA3 fingerprint of
+    a real browser). VOE 403s plain requests from some runner IPs
+    (job 15bcb63962, voe.sx/rj9umiekwstb, 2026-12-22) while the same
+    link opens fine elsewhere — same fingerprint class as the
+    Dailymotion CDN 403 that yt-dlp+curl_cffi already beats.
+    curl_cffi ships with yt-dlp[default,curl-cffi] in
+    requirements.txt. Returns a requests-like response or None."""
+    try:
+        from curl_cffi import requests as cffi_requests
+    except Exception:
+        return None
+    try:
+        return cffi_requests.get(url, headers=headers,
+                                 impersonate="chrome",
+                                 timeout=timeout)
+    except Exception as e:
+        print("curl_cffi get failed:", e, flush=True)
+        return None
+
+
+def _get_retry(sess, url, headers, timeout=60):
+    """GET with backoff on 403/429/5xx + curl_cffi fallback.
+    A single 403 used to kill the whole draft at the download
+    stage even though the link was alive."""
+    r = None
+    for attempt, delay in enumerate((0, 3, 8, 20)):
+        if delay:
+            time.sleep(delay)
+        try:
+            r = sess.get(url, headers=headers, timeout=timeout)
+        except requests.RequestException as e:
+            print(f"get attempt {attempt + 1} error: {e}", flush=True)
+            r = None
+            continue
+        if r.status_code not in (403, 429, 500, 502, 503, 504):
+            return r
+        print(f"get {url[:80]} -> {r.status_code} "
+              f"(attempt {attempt + 1})", flush=True)
+        # Fingerprint-blocked? Try impersonated fetch right away.
+        imp = _impersonated_get(url, headers, timeout)
+        if imp is not None and imp.status_code == 200:
+            return imp
+    if r is None:
+        raise RuntimeError(f"download: {url[:80]} ကို ဆက်သွယ်မရဘူး")
+    return r
+
+
 def voe_source(page_url):
     """Proven VOE extractor: mirror page's application/json blob ->
     ROT13 -> delimiter swap -> strip '_' -> b64 -> -3/byte -> reverse
@@ -711,10 +759,20 @@ def voe_source(page_url):
     url = page_url
     sess = requests.Session()  # keep VOE cookies across mirror hops
     for _hop in range(4):
-        r = sess.get(url, headers=BROWSER_HEADERS, timeout=60)
-        if r.status_code == 403:  # retry once, browser-like + referer
-            r = sess.get(url, headers={**BROWSER_HEADERS,
-                         "Referer": page_url}, timeout=60)
+        r = _get_retry(sess, url,
+                       {**BROWSER_HEADERS, "Referer": page_url})
+        if r.status_code == 403 and _hop == 0:
+            # Alternate VOE URL form: /<code> <-> /e/<code> sometimes
+            # routes to a different mirror that is not blocking us.
+            p = urllib.parse.urlparse(url)
+            alt_path = (p.path[2:] if p.path.startswith("/e/")
+                        else "/e" + p.path)
+            alt = urllib.parse.urlunparse(p._replace(path=alt_path))
+            print("VOE 403, trying alternate form:", alt, flush=True)
+            r2 = _get_retry(sess, alt,
+                            {**BROWSER_HEADERS, "Referer": page_url})
+            if r2.status_code == 200:
+                r, url = r2, alt
         r.raise_for_status()
         page = r.text
         m = re.search(r'<script type="application/json">(.*?)</script>',
@@ -755,12 +813,8 @@ def voe_source(page_url):
 
 def _get_text(url, referer=""):
     hdr = dict(BROWSER_HEADERS)
-    if referer:
-        hdr["Referer"] = referer
-    r = requests.get(url, headers=hdr, timeout=60)
-    if r.status_code == 403 and not referer:
-        r = requests.get(url, headers={**hdr, "Referer": url},
-                         timeout=60)
+    hdr["Referer"] = referer or url
+    r = _get_retry(requests.Session(), url, hdr)
     r.raise_for_status()
     return r.text
 
@@ -801,14 +855,30 @@ def download_hls(master_url, work, referer=""):
     def fetch(pair):
         i, u = pair
         p = seg_dir / f"s{i:05d}.part"
-        with requests.get(u, headers={**BROWSER_HEADERS,
-                          "Referer": referer or master_url}, stream=True,
-                          timeout=300) as r:
-            r.raise_for_status()
-            with open(p, "wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    f.write(chunk)
-        return p
+        hdr = {**BROWSER_HEADERS, "Referer": referer or master_url}
+        last = None
+        for attempt, delay in enumerate((0, 2, 6)):
+            if delay:
+                time.sleep(delay)
+            try:
+                with requests.get(u, headers=hdr, stream=True,
+                                  timeout=300) as r:
+                    if r.status_code in (403, 429, 500, 502, 503, 504):
+                        last = RuntimeError(
+                            f"HLS segment {i}: HTTP {r.status_code}")
+                        imp = _impersonated_get(u, hdr, timeout=300)
+                        if imp is not None and imp.status_code == 200:
+                            p.write_bytes(imp.content)
+                            return p
+                        continue
+                    r.raise_for_status()
+                    with open(p, "wb") as f:
+                        for chunk in r.iter_content(1 << 20):
+                            f.write(chunk)
+                return p
+            except requests.RequestException as e:
+                last = e
+        raise last or RuntimeError(f"HLS segment {i} download failed")
 
     jobs = list(enumerate(seg_urls))
     if init_url:
