@@ -112,6 +112,16 @@ def render_part(man, png_dir, out):
     """Render one part; streamed source first, full-download source
     as in-runner fallback. Raises if both fail or duration is off."""
     span = float(man["w1"]) - float(man["w0"])
+    # Correctness cap (job 08884cb71b): long single-frame-PNG overlay
+    # chains silently stop applying partway through a part — a 300s
+    # window with ~116 cues lost overlays from ~155s in with no
+    # error. Refuse long spans / dense cue chains so the parent
+    # falls back to its 60s-window local render instead of shipping
+    # a film with missing subtitles.
+    if span > 61.0 or len(man["cues"]) > 70:
+        raise RuntimeError(
+            f"part span {span:.0f}s / {len(man['cues'])} cues exceeds "
+            "overlay-chain cap (61s / 70 cues)")
     sources = [man["src_url"]]
     last_err = None
     for attempt, source in enumerate(sources):

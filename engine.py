@@ -2802,10 +2802,72 @@ def _concat_parts(parts, out_path):
     return out_path
 
 
+def _verify_part_overlays(part_path, cues, plan, label="part",
+                          span=None):
+    """Frame-check that subtitle overlays actually landed in a rendered
+    window/part. Long single-frame-PNG overlay chains silently stop
+    applying partway through a window (job 08884cb71b: 300s window,
+    ~116 cues, overlays gone from ~155s in, no ffmpeg error), so
+    duration checks alone ship films with missing subtitles.
+    `cues` = [(png_path, rel_start, rel_end)] relative to part start.
+    Checks the latest cue whose midpoint sits inside the part: extract
+    that frame and compare pixels under the cue PNG's opaque mask
+    against the PNG's own colours. Returns True/False; True when
+    there is no checkable cue (nothing to prove)."""
+    span_cues = [(p, s, e) for p, s, e in cues
+                 if e > s and (s + e) / 2 > 0.5
+                 and (span is None or (s + e) / 2 < span - 0.2)]
+    if not span_cues:
+        return True
+    png_path, s, e = max(span_cues, key=lambda c: c[1])
+    mid = max(0.1, (s + e) / 2)
+    frame = pathlib.Path(str(part_path) + ".vframe.png")
+    try:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
+                        "-ss", f"{mid:.3f}", "-i", str(part_path),
+                        "-frames:v", "1", str(frame)],
+                       check=True, timeout=120)
+        from PIL import Image
+        fr = Image.open(frame).convert("RGB")
+        cue = Image.open(png_path).convert("RGBA")
+        W, H = plan["W"], plan["H"]
+        if fr.size != (W, H):
+            fr = fr.resize((W, H))
+        x0 = (W - cue.width) // 2
+        y0 = plan["band_cy"] - cue.height // 2
+        fp, cp = fr.load(), cue.load()
+        hit = tot = 0
+        step = max(1, cue.width // 200)
+        for yy in range(0, cue.height, step):
+            for xx in range(0, cue.width, step):
+                r, g, b, a = cp[xx, yy]
+                if a < 200:
+                    continue
+                fx, fy = x0 + xx, y0 + yy
+                if not (0 <= fx < W and 0 <= fy < H):
+                    continue
+                tot += 1
+                fr_, fg, fb = fp[fx, fy]
+                if abs(fr_ - r) + abs(fg - g) + abs(fb - b) < 160:
+                    hit += 1
+        frac = hit / tot if tot else 1.0
+        print(f"overlay verify {label}: cue@{mid:.1f}s "
+              f"mask-match {frac:.2f} ({hit}/{tot})", flush=True)
+        return frac >= 0.45
+    except Exception as ex:
+        # A broken checker must not kill a good render; the short
+        # windows are the primary fix, this gate is the backstop.
+        print(f"overlay verify {label} skipped: {ex}", flush=True)
+        return True
+    finally:
+        frame.unlink(missing_ok=True)
+
+
 def render(video, segs, cfg, duration, cb):
     """prod.render (logo dropped — not in the settings shape): ALWAYS
     720x1280 centre-crop fill; blur box from settings fractions; subs
-    centred on the blur band; 300s windows + concat."""
+    centred on the blur band; 60s windows + concat (300s windows
+    silently lost overlays partway — see _verify_part_overlays)."""
     plan = _render_plan(video, cfg)
     W, H, MAXRATE = plan["W"], plan["H"], plan["MAXRATE"]
     cw, ch, cx, cy = plan["cw"], plan["ch"], plan["cx"], plan["cy"]
@@ -2820,7 +2882,7 @@ def render(video, segs, cfg, duration, cb):
         from PIL import Image as _Im
         plan["logo_x"] = max(0, min(plan["logo_x"],
                                     W - _Im.open(logo_png).width))
-    WIN = 300.0
+    WIN = 60.0
     nwin = max(1, int(duration // WIN) + (1 if duration % WIN > 0.5 else 0))
     parts = [WORK / f"part{wi:03d}.mp4" for wi in range(nwin)]
 
@@ -2877,6 +2939,13 @@ def render(video, segs, cfg, duration, cb):
         cmd[1:1] = ["-threads", "1"]
         print(f"render window {wi + 1}/{nwin}", flush=True)
         subprocess.run(cmd, check=True)
+        if not _verify_part_overlays(
+                part, [(p, max(0.0, s), e) for p, s, e in win_pngs],
+                plan, label=f"window {wi + 1}/{nwin}",
+                span=w1 - w0):
+            raise RuntimeError(
+                f"render window {wi + 1}/{nwin}: subtitle overlays "
+                "missing in output frame — refusing to ship")
         return wi
     done = 0
     with ThreadPoolExecutor(max_workers=4) as ex:
@@ -3032,14 +3101,18 @@ def download_asset(asset, dest):
 
 
 # ------------------------------------------------------ matrix render
-def _render_parts(duration, max_parts=24, min_span=60.0):
-    """Split [0, duration) into <=max_parts equal spans for the render
-    matrix. Spans stay >=~min_span so runner startup (~30-60s) never
-    dominates: 35min -> 24x87.5s, 2.5h -> 24x375s, 10min -> 10x60s.
-    Equal spans (not 300s windows) balance the slowest runner."""
-    if duration <= min_span:
+def _render_parts(duration, max_parts=160, max_span=60.0):
+    """Split [0, duration) into equal spans of <=max_span seconds for
+    the render matrix. The span cap is a correctness limit, not a
+    tuning knob: long single-frame-PNG overlay chains silently stop
+    applying partway through a part (job 08884cb71b, 300s window /
+    ~116 cues, overlays gone from ~155s in). 120s/41 cues was proven
+    good; 60s keeps a wide margin (~25 cues/part typical).
+    42min -> 43x~59s, 2.5h -> 150x60s (under the 256-job matrix
+    limit). Equal spans balance the slowest runner."""
+    if duration <= max_span:
         return [(0.0, float(duration))]
-    n = max(1, min(max_parts, int(duration // min_span)))
+    n = max(1, min(max_parts, math.ceil(duration / max_span)))
     span = duration / n
     return [(round(i * span, 3),
              round(min(duration, (i + 1) * span), 3))
@@ -3053,7 +3126,7 @@ def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name):
     identical to the local render. Cue times are relative to w0,
     unclamped — the runner applies the same max(0, s) the local
     window render does, so a cue crossing a part boundary shows in
-    both parts exactly as it does across local 300s windows."""
+    both parts exactly as it does across local 60s windows."""
     cues = [{"png": pathlib.Path(p).name,
              "start": round(s - w0, 3), "end": round(e - w0, 3)}
             for p, s, e in pngs if e > w0 and s < w1]
@@ -3089,7 +3162,7 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name,
 
 def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                   rel):
-    """Render split across <=24 GitHub Actions runners
+    """Render split across GitHub Actions runners (<=60s parts)
     (render-matrix.yml + render_chunk.py), mirroring the align
     matrix. Each runner HTTP-range-streams ONLY its span from the
     public release asset (ffmpeg -ss before -i on the download URL —
@@ -3145,10 +3218,12 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             return None
         want = {f"render_part_{token}_{i}.mp4"
                 for i in range(len(parts))}
-        # Generous but bounded: worst span 375s encodes in ~1-3min;
-        # 10min without all parts means something is stuck and the
-        # local fallback, though slow, is the honest path.
-        deadline = time.time() + 600
+        # Generous but bounded: 60s spans encode in well under a
+        # minute, but up to 150 parts queue behind the account's
+        # concurrent-job limit; 15min without all parts means
+        # something is stuck and the local fallback, though slow,
+        # is the honest path.
+        deadline = time.time() + 900
         found = {}
         while time.time() < deadline:
             time.sleep(5)
@@ -3181,6 +3256,18 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                 print(f"render matrix: part {lp.name} duration "
                       f"{pd:.1f}s != span {w1 - w0:.1f}s",
                       flush=True)
+                return None
+            # Overlay gate: a part can have perfect duration and
+            # still be missing its subtitles (silent overlay-chain
+            # truncation). Frame-check the part's latest cue before
+            # trusting the concat; failure -> local fallback.
+            part_cues = [(p, max(0.0, s - w0), e - w0)
+                         for p, s, e in pngs if e > w0 and s < w1]
+            if not _verify_part_overlays(
+                    lp, part_cues, plan, label=f"matrix {lp.name}",
+                    span=w1 - w0):
+                print(f"render matrix: part {lp.name} overlays "
+                      "missing — local fallback", flush=True)
                 return None
             total += pd
         if abs(total - duration) > 3.0:
