@@ -35,11 +35,6 @@ import pathlib
 
 import requests
 
-# Dynamic centered 9:16 crop: derive size from actual frame dims
-# (post-SAR/rotation) instead of probed cw/ch, which can exceed the
-# frame and make ffmpeg exit 234. Even dims; x/y default to centered.
-CROP_9_16 = "crop='trunc(min(iw,ih*9/16)/2)*2':'trunc(min(ih,iw*16/9)/2)*2'"
-
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
@@ -1034,38 +1029,53 @@ def has_audio(path):
 
 PREVIEW_CHUNK_S = 300
 
+# 9:16 centre-crop computed by ffmpeg from the ACTUAL decoded frame
+# size, never from ffprobe numbers. Probed width/height are the
+# CODED size: a source coded 1080x1920 with rotation=90 side-data
+# decodes (autorotate) to 1920x1080, so a probed crop=1080:1920 is
+# taller than the real frame and ffmpeg dies exit 234 "Invalid too
+# big or non positive size" (2026-12-21 preview failure). The same
+# mismatch bites anamorphic SAR sources. min() against iw/ih after
+# the SAR-normalising scale can never exceed the frame; crop x/y
+# default to centre. Keep render_chunk.py's copy in sync.
+CROP_9_16 = ("crop=w='trunc(min(iw\\,ih*9/16)/2)*2'"
+             ":h='trunc(min(ih\\,iw*16/9)/2)*2'")
+
 
 def make_preview(video, out, duration=None, start=0):
     """Editor preview chunk: same 9:16 centre-crop as the final
     render, 480x854, crf 28, 800 kbps cap, aac 64k audio when the
     source has any. start/duration select the chunk window."""
-    sw, sh, _ = ffprobe(video)
-    sar = probe_sar(video)
-    nw = max(2, int(sw * sar) // 2 * 2)
-    nh = max(2, sh // 2 * 2)
-    if nw / nh > 9 / 16:
-        ch, cw = nh, int(nh * 9 / 16)
-    else:
-        cw, ch = nw, int(nw * 16 / 9)
-    cx, cy = (nw - cw) // 2, (nh - ch) // 2
-    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    base = ["ffmpeg", "-y", "-loglevel", "error"]
     if start:
-        cmd += ["-ss", str(start)]
-    if duration:
-        cmd += ["-t", str(duration)]
-    cmd += ["-i", str(video),
-            "-vf", "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
-                   ":flags=lanczos,setsar=1,"
-                   f"{CROP_9_16},scale=480:854"
-                   ":flags=lanczos,setsar=1",
-           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-           "-maxrate", "800k", "-bufsize", "1600k"]
+        base += ["-ss", str(start)]
+    base += ["-i", str(video)]
+    # -t MUST be an output option, never input: input -t with -ss on
+    # VOE sources whose video timestamps lag audio let some chunks
+    # run 386-456s of video with only 300s of audio (2026-12-22,
+    # job 08884cb71b) — editor then played silent video past the
+    # chunk end and repeated content on chunk advance.
+    tail = (["-t", str(duration)] if duration else []) + [
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+            "-maxrate", "800k", "-bufsize", "1600k"]
     if has_audio(video):
-        cmd += ["-c:a", "aac", "-b:a", "64k"]
+        tail += ["-c:a", "aac", "-b:a", "64k"]
     else:
-        cmd += ["-an"]
-    cmd += ["-movflags", "+faststart", str(out)]
-    subprocess.run(cmd, check=True)
+        tail += ["-an"]
+    tail += ["-movflags", "+faststart", str(out)]
+    vf = ("scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
+          ":flags=lanczos,setsar=1,"
+          f"{CROP_9_16},scale=480:854:flags=lanczos,setsar=1")
+    try:
+        subprocess.run(base + ["-vf", vf] + tail, check=True)
+    except subprocess.CalledProcessError:
+        # Last resort: fit-and-pad, no crop at all. A padded preview
+        # in the editor beats a failed draft (preview failure used
+        # to fail the whole job after 90%).
+        vf_pad = ("scale=480:854:force_original_aspect_ratio=decrease"
+                  ":flags=lanczos,pad=480:854:(ow-iw)/2:(oh-ih)/2,"
+                  "setsar=1")
+        subprocess.run(base + ["-vf", vf_pad] + tail, check=True)
     return out
 
 
@@ -2280,15 +2290,17 @@ def _norm_words(s):
 def ocr_intervals(video, duration):
     """ocr_timing.py: RapidOCR over the EN-subtitle band (y .70-.94 of
     the SOURCE frame) at 2.5 fps, merged into caption intervals."""
-    sw, sh, _ = ffprobe(video)
-    y0, y1 = int(sh * 0.70), int(sh * 0.94)
     fdir = WORK / "ocrframes"
     fdir.mkdir(exist_ok=True)
     for f in glob.glob(str(fdir / "*.png")):
         os.remove(f)
+    # Dynamic band crop from decoded size (rotation/SAR-safe, see
+    # CROP_9_16): probed sw/sh are coded size and can exceed the
+    # autorotated frame -> ffmpeg exit 234.
     subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
-         "-vf", f"fps=2.5,crop={sw}:{y1-y0}:0:{y0},scale={sw*2}:{(y1-y0)*2}",
+         "-vf", "fps=2.5,crop=w=iw:h='trunc(ih*0.24/2)*2':x=0"
+                ":y='trunc(ih*0.70/2)*2',scale=iw*2:ih*2",
          "-t", str(duration), str(fdir / "f%05d.png")], check=True)
     frames = sorted(glob.glob(str(fdir / "*.png")))
     if not frames:
@@ -2746,7 +2758,9 @@ def render(video, segs, cfg, duration, cb):
         w0, w1 = wi * WIN, min(duration, (wi + 1) * WIN)
         win_pngs = [(p, s - w0, e - w0) for p, s, e in pngs
                     if e > w0 and s < w1]
-        inputs = ["-ss", str(w0), "-t", str(w1 - w0), "-i", str(video)]
+        # No input -t (see make_preview): output -t below caps both
+        # streams at the window span.
+        inputs = ["-ss", str(w0), "-i", str(video)]
         for p, _, _ in win_pngs:
             inputs += ["-i", str(p)]
         if logo_png:
@@ -2783,7 +2797,8 @@ def render(video, segs, cfg, duration, cb):
             cmd += ["-map",
                     "[aout]" if abs(vol - 1.0) > 0.001 else "0:a:0",
                     "-c:a", "aac", "-b:a", "128k"]
-        cmd += ["-c:v", "libx264", "-preset", plan.get("PRESET", "veryfast"),
+        cmd += ["-t", str(w1 - w0),
+                "-c:v", "libx264", "-preset", plan.get("PRESET", "veryfast"),
                 "-crf", plan.get("CRF", "18"),
                 "-profile:v", "high", "-level", "4.1",
                 "-maxrate", MAXRATE,
@@ -3909,11 +3924,12 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
         # died later (preview crash 2026-12-15 job 8f912a1962).
         # If align_input matches these segs and every chunk result
         # is on the release, reuse — never redo 25min of alignment.
-        prev_inp = _ckpt_download(rel, "align_input.json"); resume_match = False
-        if prev_inp and prev_inp.get("segs") == [
+        prev_inp = _ckpt_download(rel, "align_input.json")
+        resume_match = bool(prev_inp and prev_inp.get("segs") == [
                 {"start": x["start"], "end": x["end"], "en": x["en"]}
-                for x in segs]:
-            pnch = int(prev_inp.get("nch") or nch); resume_match = True; nch = pnch
+                for x in segs])
+        if resume_match:
+            pnch = int(prev_inp.get("nch") or nch)
             assets = {a["name"]: a for a in list_assets(rel)}
             if all(f"align_words_{i}.json" in assets
                    for i in range(pnch)):
@@ -3931,13 +3947,13 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
         # pre-uploaded align_audio.ogg — same job = same film, and
         # re-encoding/re-uploading it here serially delays dispatch)
         existing = {a["name"]: a for a in list_assets(rel)}
-        if resume_match:
-            kept = [a["name"] for a in existing.values()
-                    if a["name"].startswith("align_words_")]
-            print(f"align matrix: resume match - keeping "
-                  f"{len(kept)}/{nch} existing align_words",
-                  flush=True)
-        else:
+        # 2026-12-20 job d519ae0667: bg matrix timed out with most
+        # chunks uploaded, then align_segs_scicom called this again
+        # and the stale-clear DELETED the good chunks; re-dispatch
+        # failed and the draft fell into hours-long in-runner
+        # alignment at 72%. When align_input matches, existing
+        # chunks are valid — keep them, dispatch only missing.
+        if not resume_match:
             for a in existing.values():
                 if a["name"].startswith("align_words_"):
                     delete_asset(a["id"])
@@ -4012,14 +4028,12 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
                        "en": s["en"]} for s in segs]},
             ensure_ascii=False), encoding="utf-8")
         upload_asset(rel, inp, "application/json")
-        todo = list(range(nch))
-        if resume_match:
-            have = {a["name"] for a in list_assets(rel)}
-            todo = [i for i in range(nch)
-                    if f"align_words_{i}.json" not in have]
-            print(f"align matrix: resume todo {todo} "
-                  f"({nch - len(todo)}/{nch} already done)",
-                  flush=True)
+        have = {a["name"] for a in list_assets(rel)} \
+            if resume_match else set()
+        todo = [i for i in range(nch)
+                if f"align_words_{i}.json" not in have]
+        print(f"align matrix: {nch - len(todo)}/{nch} chunks "
+              f"already present, dispatching {todo}", flush=True)
         if todo and not _align_dispatch(todo):
             return None
         want = {f"align_words_{i}.json" for i in range(nch)}

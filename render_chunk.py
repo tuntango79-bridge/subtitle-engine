@@ -23,11 +23,6 @@ filter/encode shape is duplicated here).
 """
 import json, os, pathlib, subprocess, sys, urllib.request, zipfile
 
-# Dynamic centered 9:16 crop: derive size from actual frame dims
-# (post-SAR/rotation) instead of probed cw/ch, which can exceed the
-# frame and make ffmpeg exit 234. Even dims; x/y default to centered.
-CROP_9_16 = "crop='trunc(min(iw,ih*9/16)/2)*2':'trunc(min(ih,iw*16/9)/2)*2'"
-
 
 
 
@@ -41,15 +36,23 @@ def build_cmd(man, source, png_dir, out):
         # Survive transient drops mid-span; range seek still applies.
         inputs += ["-reconnect", "1", "-reconnect_streamed", "1",
                    "-reconnect_delay_max", "5"]
-    inputs += ["-ss", str(w0), "-t", str(w1 - w0), "-i", str(source)]
+    # No input -t: on VOE sources it let video run far past the span
+    # while audio stopped at the span (silent/repeated export parts,
+    # 2026-12-22). Output -t in cmd below caps both streams.
+    inputs += ["-ss", str(w0), "-i", str(source)]
     for c in man["cues"]:
         inputs += ["-i", str(pathlib.Path(png_dir) / c["png"])]
     if man.get("logo"):
         inputs += ["-i", str(pathlib.Path(png_dir) / man["logo"])]
     W, H = plan["W"], plan["H"]
+    # Dynamic 9:16 crop from actual decoded size (rotation/SAR-safe;
+    # probed cw/ch can exceed the real frame -> exit 234). Must stay
+    # in sync with engine.CROP_9_16.
+    crop_9_16 = ("crop=w='trunc(min(iw\\,ih*9/16)/2)*2'"
+                 ":h='trunc(min(ih\\,iw*16/9)/2)*2'")
     fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
           ":flags=lanczos,setsar=1,"
-          f"{CROP_9_16},"
+          f"{crop_9_16},"
           f"scale={W}:{H}:flags=lanczos,"
           "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
     base = "[v0]"
@@ -86,7 +89,8 @@ def build_cmd(man, source, png_dir, out):
     # Clear-HD encode, in sync with engine.render(): crf 18 /
     # veryfast, duration-sized maxrate from the plan. Defaults keep
     # old bundles (no CRF/PRESET keys) on the new quality too.
-    cmd += ["-c:v", "libx264",
+    cmd += ["-t", str(w1 - w0),
+            "-c:v", "libx264",
             "-preset", plan.get("PRESET", "veryfast"),
             "-crf", plan.get("CRF", "18"),
             "-profile:v", "high", "-level", "4.1",
