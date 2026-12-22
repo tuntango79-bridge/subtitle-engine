@@ -2814,9 +2814,24 @@ def _verify_part_overlays(part_path, cues, plan, label="part",
     that frame and compare pixels under the cue PNG's opaque mask
     against the PNG's own colours. Returns True/False; True when
     there is no checkable cue (nothing to prove)."""
+    # Strictly-inside cues only: start at/after the window start
+    # (relative s >= 0) and midpoint before the window end. A cue
+    # that began in the previous window (s clamped to 0 by callers)
+    # or one straddling the window end can be legitimately absent /
+    # half-drawn in this part's frames — selecting it false-fails a
+    # good render (2026-12-22: window 2/43 verify died at 0.04 on
+    # an edge cue while the window itself was fine).
     span_cues = [(p, s, e) for p, s, e in cues
-                 if e > s and (s + e) / 2 > 0.5
+                 if e > s and s >= 0 and (s + e) / 2 > 0.5
                  and (span is None or (s + e) / 2 < span - 0.2)]
+    # Prefer the latest cue fully inside the span with enough
+    # on-screen time to sample; fall back to any strictly-inside
+    # cue when none qualifies.
+    full = [(p, s, e) for p, s, e in span_cues
+            if e - s >= 0.5
+            and (span is None or e <= span)]
+    if full:
+        span_cues = full
     if not span_cues:
         return True
     png_path, s, e = max(span_cues, key=lambda c: c[1])
@@ -2983,8 +2998,7 @@ def render(video, segs, cfg, duration, cb):
                   f"{' (retry)' if attempt else ''}", flush=True)
             subprocess.run(cmd, check=True)
             if _verify_part_overlays(
-                    part, [(p, max(0.0, s), e)
-                           for p, s, e in win_pngs],
+                    part, [(p, s, e) for p, s, e in win_pngs],
                     plan, label=f"window {wi + 1}/{nwin}",
                     span=w1 - w0):
                 return wi
@@ -3293,7 +3307,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         # either attempt may still fetch them; cleanup happens on
         # success below, stale leftovers by the >2h sweep above.
         pending = set(range(len(parts)))
-        for attempt in range(2):
+        for attempt in range(3):
             if attempt:
                 # Re-upload any bundle that vanished; delete bad
                 # part assets so the wait below sees only fresh
@@ -3328,17 +3342,23 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             # account's concurrent-job limit and a runner's apt
             # ffmpeg install alone took 14-20min on 2026-12-22.
             deadline = time.time() + 900
+            # Track the latest asset listing EVERY poll: parts that
+            # arrived before the deadline are good and must be kept.
+            # The old code only recorded assets when ALL parts had
+            # arrived, so a deadline expiry forgot 41/43 landed
+            # parts, re-dispatched every part, and the retry's
+            # --clobber uploads destroyed previously-good parts
+            # 16/17 (2026-12-22).
             found = {}
             while time.time() < deadline:
                 time.sleep(5)
-                assets = {a["name"]: a for a in list_assets(rel)}
-                got = want & set(assets)
+                found = {a["name"]: a for a in list_assets(rel)}
+                got = want & set(found)
                 done_n = len(parts) - len(pending) + len(got)
                 cb(0.05 + 0.8 * done_n / len(parts))
                 print(f"render matrix: {done_n}/{len(parts)} "
                       "parts", flush=True)
                 if got == want:
-                    found = assets
                     break
             arrived = [i for i in sorted(pending)
                        if f"render_part_{token}_{i}.mp4" in found]
@@ -3364,7 +3384,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                           flush=True)
                     bad.add(i)
                     continue
-                part_cues = [(p, max(0.0, s - w0), e - w0)
+                part_cues = [(p, s - w0, e - w0)
                              for p, s, e in pngs
                              if e > w0 and s < w1]
                 if not _verify_part_overlays(
