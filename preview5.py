@@ -28,6 +28,52 @@ import requests  # noqa: E402
 import engine  # noqa: E402  (claim/preview helpers; no claim taken)
 
 
+def _valid_clip(path):
+    try:
+        if not path.exists() or path.stat().st_size < 100000:
+            return False
+        _, _, dur = engine.ffprobe(path)
+        return bool(dur and dur > 10)
+    except Exception:
+        return False
+
+
+def _cut(src, clip, copy=False):
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-t", "300",
+           "-i", str(src)]
+    if copy:
+        cmd += ["-c", "copy"]
+    else:
+        cmd += ["-vf",
+                "scale=720:1280:force_original_aspect_ratio=decrease"
+                ":flags=lanczos,"
+                "pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "20", "-profile:v", "high", "-level", "4.1",
+                "-maxrate", "1072k", "-bufsize", "2144k",
+                "-c:a", "aac", "-b:a", "128k"]
+    cmd += ["-movflags", "+faststart", str(clip)]
+    r = subprocess.run(cmd)
+    # returncode -11 = ffmpeg segfault (seen 2026-12-24); any
+    # nonzero / invalid output falls through to the next route.
+    if r.returncode != 0:
+        print(f"cut failed rc={r.returncode} copy={copy} src={src}",
+              flush=True)
+        return False
+    return _valid_clip(clip)
+
+
+def _download(url, dest):
+    with requests.get(url, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+    print("downloaded bytes:", dest.stat().st_size, flush=True)
+    return dest.exists() and dest.stat().st_size > 1000000
+
+
 def main():
     if not JOB_ID:
         print("JOB_ID required", flush=True)
@@ -50,23 +96,25 @@ def main():
         return 0
     clip = pathlib.Path(f"preview5-{JOB_ID}.mp4")
     thumb = pathlib.Path(f"thumb-{JOB_ID}.jpg")
-    subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-t", "300",
-         "-i", url,
-         "-vf", "scale=720:1280:force_original_aspect_ratio=decrease"
-                ":flags=lanczos,"
-                "pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-         "-profile:v", "high", "-level", "4.1",
-         "-maxrate", "1072k", "-bufsize", "2144k",
-         "-c:a", "aac", "-b:a", "128k",
-         "-movflags", "+faststart", str(clip)], check=True)
+    # Route 1: remote input, re-encode 720x1280. Route 2 (ffmpeg
+    # segfault / any failure): download output.mp4 locally, cut
+    # from the local file. Route 3: local stream-copy cut.
+    if not _cut(url, clip):
+        local = pathlib.Path(f"output-{JOB_ID}.mp4")
+        if not _download(url, local):
+            print("local download failed", flush=True)
+            return 1
+        if not _cut(local, clip) and not _cut(local, clip, copy=True):
+            print("all cut routes failed", flush=True)
+            return 1
     print("clip bytes:", clip.stat().st_size, flush=True)
-    subprocess.run(
+    r = subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error", "-ss", "10",
          "-i", str(clip), "-frames:v", "1",
-         "-vf", "scale=180:320", "-q:v", "5", str(thumb)],
-        check=True)
+         "-vf", "scale=180:320", "-q:v", "5", str(thumb)])
+    if r.returncode != 0 or not thumb.exists():
+        print("thumb failed rc=", r.returncode, flush=True)
+        thumb = pathlib.Path("")
     try:
         _, _, dur = engine.ffprobe(clip)
     except Exception:
