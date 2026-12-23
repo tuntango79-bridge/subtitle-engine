@@ -67,15 +67,30 @@ def build_cmd(man, source, png_dir, out):
           f"scale={W}:{H}:flags=lanczos,"
           "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
     base = "[v0]"
-    # Blur ON = band present the whole film, start to end
-    # (every part, cue or no cue). OFF = no blur chain.
+    # Blur = thin cue-timed layers from manifest (engine
+    # _blur_layers/_blur_fc; keep in sync). No cue = no blur.
+    # Old bundles without blur_layers keep the legacy band.
     if plan["blur"]:
-        fc.append(f"{base}split[ba][bb]")
-        br = plan.get("blur_r") or max(1, min(20, plan["bh"] // 4 - 1))
-        fc.append(f"[bb]crop={plan['bw']}:{plan['bh']}:"
-                  f"{plan['bx']}:{plan['by']},boxblur={br}:2[blur]")
-        fc.append(f"[ba][blur]overlay={plan['bx']}:{plan['by']}[vb]")
-        base = "[vb]"
+        br = plan.get("blur_r") or 10
+        layers = man.get("blur_layers")
+        if layers is None:
+            fc.append(f"{base}split[ba][bb]")
+            fc.append(f"[bb]crop={plan['bw']}:{plan['bh']}:"
+                      f"{plan['bx']}:{plan['by']},boxblur={br}:2[blur]")
+            fc.append(f"[ba][blur]overlay={plan['bx']}:{plan['by']}[vb]")
+            base = "[vb]"
+        elif layers:
+            fc.append(f"{base}split={len(layers) + 1}[ba]"
+                      + "".join(f"[bb{i}]" for i in range(len(layers))))
+            cur = "[ba]"
+            for i, (bx, y, bw, h, ivs) in enumerate(layers):
+                fc.append(f"[bb{i}]crop={bw}:{h}:{bx}:{y},"
+                          f"boxblur={br}:2[blur{i}]")
+                en = "+".join(f"between(t\\,{a}\\,{b})" for a, b in ivs)
+                fc.append(f"{cur}[blur{i}]overlay={bx}:{y}:"
+                          f"enable='{en}'[vb{i}]")
+                cur = f"[vb{i}]"
+            base = cur
     band_cy = plan["band_cy"]
     if has_track:
         pos = ("0:0" if man.get("logo_in_track")

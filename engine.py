@@ -2788,7 +2788,8 @@ def detect_hardsub(video, duration, samples=48):
                         or max(xs) - min(xs) < 0.08:
                     continue
                 boxes.append((i, txt, min(ys), max(ys),
-                              (min(ys) + max(ys)) / 2))
+                              (min(ys) + max(ys)) / 2,
+                              min(xs), max(xs)))
         if not n_frames:
             return None
         clusters = []
@@ -2813,14 +2814,80 @@ def detect_hardsub(video, duration, samples=48):
                "distinct_texts": distinct, "n_frames": n_frames}
         if support and box_frames >= 6 and distinct >= 5:
             items = [x for c in support for x in c]
-            y_top = max(0.0, float(np.percentile(
-                [x[2] for x in items], 5)) - 0.014)
-            y_bot = min(1.0, float(np.percentile(
-                [x[3] for x in items], 95)) + 0.014)
+            # Thin per-line geometry (user 2026-12-23 night: old union
+            # band 0.15-0.17 of frame was too big/thick, always
+            # visible, yet still peeked). Clusters are the three
+            # caption positions: two-line top / single / two-line
+            # bottom. Bands are one/two text lines + 0.007 pad, and
+            # render shows them ONLY during cue intervals.
+            sup = sorted(support, key=lambda c: float(np.mean(
+                [x[4] for x in c])))
+            ycs = [float(np.mean([x[4] for x in c])) for c in sup]
+            line_h = float(np.median([x[3] - x[2] for x in items]))
+            line_h = min(0.075, max(0.030, line_h * 0.88))  # OCR box > glyph
+            char_w = float(np.median(
+                [(x[6] - x[5]) / max(1, len(x[1])) for x in items]))
+            char_w = min(0.055, max(0.022, char_w))
+            pad = 0.007
+            # Position by frame shape, not cluster order: single-line
+            # captions sit at the middle cluster on some films
+            # (7df4 yc .758) but at the TOP cluster on others
+            # (dragon single yc .697, two-line .725/.776) - cluster
+            # order alone left dragon single-line tops peeking.
+            by_frame = {}
+            for x in items:
+                by_frame.setdefault(x[0], []).append(x)
+            singles = [v[0] for v in by_frame.values() if len(v) == 1]
+            doubles = [sorted(v, key=lambda x: x[4])
+                       for v in by_frame.values() if len(v) >= 2]
+            if len(ycs) >= 3:
+                top_yc, bot_yc = ycs[0], ycs[-1]
+                mid_yc = min(ycs[1:-1],
+                             key=lambda y: abs(y - (top_yc + bot_yc) / 2))
+            elif len(ycs) == 2:
+                top_yc, bot_yc = ycs
+                mid_yc = (top_yc + bot_yc) / 2
+            else:
+                mid_yc = ycs[0]
+                top_yc = mid_yc - line_h * 0.58
+                bot_yc = mid_yc + line_h * 0.58
+            if len(singles) >= 3:
+                mid_yc = float(np.median([x[4] for x in singles]))
+            if len(doubles) >= 3:
+                top_yc = float(np.median([v[0][4] for v in doubles]))
+                bot_yc = float(np.median([v[-1][4] for v in doubles]))
+            s_y = max(0.0, mid_yc - line_h / 2 - pad)
+            s_h = line_h + 2 * pad
+            d_y = max(0.0, top_yc - line_h / 2 - pad)
+            d_h = (bot_yc - top_yc) + line_h + 2 * pad
+            # Caption position jitters between episodes in compiled
+            # films (dragon single y .680-.732): widen to the
+            # observed p10-top..p90-bottom, capped, instead of a
+            # tight median band that peeks at the edges.
+            if len(singles) >= 3:
+                lo = float(np.percentile([x[2] for x in singles], 10)) - 0.003
+                hi = float(np.percentile([x[3] for x in singles], 90)) + 0.003
+                if 0.04 <= hi - lo <= 0.095:
+                    s_y, s_h = max(0.0, lo), hi - lo
+            if len(doubles) >= 3:
+                lo = float(np.percentile(
+                    [v[0][2] for v in doubles], 10)) - 0.003
+                hi = float(np.percentile(
+                    [v[-1][3] for v in doubles], 90)) + 0.003
+                if 0.07 <= hi - lo <= 0.16:
+                    d_y, d_h = max(0.0, lo), hi - lo
+            if s_h < 0.070:  # position jitter: grow upward
+                s_y = max(0.0, s_y - (0.070 - s_h)); s_h = 0.070
             out.update({"blur_enable": True,
-                        "blur_y": round(y_top, 4),
-                        "blur_h": round(y_bot - y_top, 4),
-                        "sub_y": round((y_top + y_bot) / 2, 4)})
+                        "blur_y": round(d_y, 4),
+                        "blur_h": round(d_h, 4),
+                        "blur_single_y": round(s_y, 4),
+                        "blur_single_h": round(s_h, 4),
+                        "blur_double_y": round(d_y, 4),
+                        "blur_double_h": round(d_h, 4),
+                        "blur_line_h": round(line_h, 4),
+                        "blur_char_w": round(char_w, 4),
+                        "sub_y": round(d_y + d_h / 2, 4)})
         print(f"hardsub: blur={'ON' if out['blur_enable'] else 'OFF'} "
               f"band={out['blur_y']}.."
               f"{None if out['blur_y'] is None else round(out['blur_y'] + out['blur_h'], 4)} "
@@ -2844,10 +2911,14 @@ def apply_hardsub(cfg, hardsub):
     if not hardsub.get("blur_enable"):
         cfg.pop("sub_y", None)
     if hardsub.get("blur_enable") and hardsub.get("blur_y") is not None:
-        cfg["blur_x"] = 0.03
-        cfg["blur_w"] = 0.94
+        cfg["blur_x"] = 0.015
+        cfg["blur_w"] = 0.97
         cfg["blur_y"] = hardsub["blur_y"]
         cfg["blur_h"] = hardsub["blur_h"]
+        for k in ("blur_single_y", "blur_single_h", "blur_double_y",
+                  "blur_double_h", "blur_line_h", "blur_char_w"):
+            if hardsub.get(k) is not None:
+                cfg[k] = hardsub[k]
         if hardsub.get("sub_y") is not None:
             cfg["sub_y"] = hardsub["sub_y"]
     return cfg
@@ -3203,6 +3274,85 @@ def render_logo_png(cfg, W, H, path):
 
 
 
+def _blur_bands(cfg, H):
+    """(single, double) blur bands in pixels (y, h). Detected
+    per-line geometry wins; otherwise derive thin bands centred on
+    the configured band (never the old full union height)."""
+    by = float(cfg.get("blur_y", 0.7275))
+    bh = float(cfg.get("blur_h", 0.09))
+    cy = by + bh / 2
+    if cfg.get("blur_single_y") is not None:
+        s_y = float(cfg["blur_single_y"])
+        s_h = float(cfg.get("blur_single_h", 0.055))
+        d_y = float(cfg.get("blur_double_y", s_y))
+        d_h = float(cfg.get("blur_double_h", s_h * 2))
+    else:
+        s_h = min(0.062, max(0.042, bh * 0.45))
+        d_h = min(0.135, max(s_h * 1.7, bh * 0.82))
+        s_y, d_y = cy - s_h / 2, cy - d_h / 2
+    def px(y, h):
+        y = max(0.0, min(0.98, y)); h = max(0.03, min(0.16, h))
+        return int(H * y), max(24, int(H * h))
+    return px(s_y, s_h), px(d_y, d_h)
+
+
+def _blur_layers(segs, plan, w0, w1):
+    """Cue-timed thin blur layers for one window/part.
+
+    Grouped by (band, width bucket) so a 60s part needs <=8 overlay
+    layers, each enabled only during its cue intervals (padded
+    -0.20/+0.25s for hardsub/cue offset, gaps <0.35s merged).
+    No cue = no blur (user 2026-12-23: always-visible band).
+    Width from English line length; two-line when en > 24 chars."""
+    if not plan.get("blur"):
+        return []
+    W = plan["W"]
+    groups = {}
+    for seg in segs or []:
+        s = float(seg.get("start", 0)); e = float(seg.get("end", s))
+        if e <= w0 or s >= w1:
+            continue
+        en = str(seg.get("en") or "")
+        est = len(en) if en else int(len(str(seg.get("my") or "")) * 1.6)
+        double = est > 24 or "\n" in en
+        line_len = min(est, int(est * 0.78) + 2) if double else est
+        wf = (0.45 if line_len <= 10 else 0.65 if line_len <= 16
+              else 0.85 if line_len <= 22 else 0.97)
+        y, h = plan["blur_double"] if double else plan["blur_single"]
+        bw = int(W * wf); bx = (W - bw) // 2
+        key = (bx, y, bw, h)
+        groups.setdefault(key, []).append(
+            (max(0.0, s - w0 - 0.20), min(w1 - w0, e - w0 + 0.25)))
+    layers = []
+    for (bx, y, bw, h), ivs in sorted(groups.items()):
+        merged = []
+        for s, e in sorted(ivs):
+            if merged and s - merged[-1][1] < 0.35:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([round(s, 3), round(e, 3)])
+        layers.append([bx, y, bw, h, merged])
+    return layers
+
+
+def _blur_fc(base, layers, blur_r):
+    """Filter chain for cue-timed blur layers. Keep render_chunk.py
+    copy in sync."""
+    if not layers:
+        return [], base
+    fc = [f"{base}split={len(layers) + 1}[ba]"
+          + "".join(f"[bb{i}]" for i in range(len(layers)))]
+    cur = "[ba]"
+    for i, (bx, y, bw, h, ivs) in enumerate(layers):
+        fc.append(f"[bb{i}]crop={bw}:{h}:{bx}:{y},"
+                  f"boxblur={blur_r}:2[blur{i}]")
+        en = "+".join(f"between(t\\,{s}\\,{e})" for s, e in ivs)
+        fc.append(f"{cur}[blur{i}]overlay={bx}:{y}:"
+                  f"enable='{en}'[vb{i}]")
+        cur = f"[vb{i}]"
+    return fc, cur
+
+
 def _render_plan(video, cfg):
     """Geometry/encode plan for render() and the matrix render.
     `video` may be a local path or an https URL (ffprobe range-reads
@@ -3249,13 +3399,15 @@ def _render_plan(video, cfg):
     bw = int(W * float(cfg.get("blur_w", 1.0)))
     bh = int(H * float(cfg.get("blur_h", 0.09)))
     band_cy = int(H * float(cfg["sub_y"])) if cfg.get("sub_y") is not None else (by + bh // 2 if blur else int(H * 0.90))
+    blur_single, blur_double = _blur_bands(cfg, H)
     return {"W": W, "H": H, "MAXRATE": MAXRATE, "CRF": "18",
             "PRESET": "veryfast", "cw": cw, "ch": ch,
             "cx": cx, "cy": cy, "base_font": base_font,
             "colour": colour, "blur": blur, "bx": bx, "by": by,
             "bw": bw, "bh": bh, "band_cy": band_cy,
             "volume": cfg["volume"], "caption_bg": cfg["caption_bg"],
-            "blur_r": max(1, min(40, round(max(1, min(20, bh // 4 - 1)) * cfg.get("blur_strength", 50) / 50))),
+            "blur_single": blur_single, "blur_double": blur_double,
+            "blur_r": max(1, min(40, round(max(1, min(20, blur_single[1] // 4 - 1)) * cfg.get("blur_strength", 50) / 50))),
             "logo_x": int(W * cfg["logo_x"]),
             "logo_y": int(H * cfg["logo_y"]),
             "audio": has_audio(video)}
@@ -3539,14 +3691,12 @@ def render(video, segs, cfg, duration, cb):
               f"{CROP_9_16},scale={W}:{H}:flags=lanczos,"
               "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
         base = "[v0]"
-        # Blur ON = band present the whole film, start to end
-        # (every window, cue or no cue). OFF = no blur chain.
+        # Blur = thin single/double-line band ONLY during cue
+        # intervals (user 2026-12-23 night). No cue = clean frame.
         if blur:
-            fc.append(f"{base}split[ba][bb]")
-            fc.append(f"[bb]crop={bw}:{bh}:{bx}:{by},"
-                      f"boxblur={plan['blur_r']}:2[blur]")
-            fc.append(f"[ba][blur]overlay={bx}:{by}[vb]")
-            base = "[vb]"
+            bfc, base = _blur_fc(base, _blur_layers(segs, plan, w0, w1),
+                                 plan["blur_r"])
+            fc += bfc
         if track:
             # Logo in track = full-frame canvas at 0:0; no logo =
             # subtitle-sized canvas centred on the band.
@@ -3784,7 +3934,7 @@ def _render_parts(duration, max_parts=160, max_span=60.0):
             for i in range(n)]
 
 
-def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name):
+def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name, segs=None):
     """Everything one render-matrix runner needs. PNGs are rendered
     HERE (Pillow+raqm, Myanmar font) and shipped in the bundle zip,
     so runners need no font/Pillow and the burned text is byte-
@@ -3797,6 +3947,7 @@ def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name):
             for p, s, e in pngs if e > w0 and s < w1]
     return {"part": part, "w0": w0, "w1": w1, "cues": cues,
             "src_url": src_url, "src_name": src_name,
+            "blur_layers": _blur_layers(segs, plan, w0, w1),
             "plan": {k: plan[k] for k in
                      ("W", "H", "MAXRATE", "CRF", "PRESET",
                       "cw", "ch", "cx", "cy",
@@ -3809,13 +3960,13 @@ def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name):
 
 
 def _build_bundles(token, parts, pngs, plan, src_url, src_name,
-                   logo_png=None):
+                   logo_png=None, segs=None):
     """One zip per part: manifest.json + that part's subtitle PNGs."""
     bdir = WORK / "render_bundles"
     bdir.mkdir(exist_ok=True)
     bundles = []
     for i, (w0, w1) in enumerate(parts):
-        man = _part_manifest(i, w0, w1, pngs, plan, src_url, src_name)
+        man = _part_manifest(i, w0, w1, pngs, plan, src_url, src_name, segs=segs)
         zp = bdir / f"render_bundle_{token}_{i}.zip"
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("manifest.json",
@@ -3875,7 +4026,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             plan["logo_x"] = max(0, min(plan["logo_x"],
                                         plan["W"] - _Im.open(logo_png).width))
         bundles = _build_bundles(token, parts, pngs, plan, src_url,
-                                 src_name, logo_png=logo_png)
+                                 src_name, logo_png=logo_png, segs=segs)
         print(f"render matrix: {len(parts)} parts, span "
               f"{parts[0][1] - parts[0][0]:.0f}s, token {token}",
               flush=True)
