@@ -3028,6 +3028,7 @@ def apply_ocr_times(segs, ivs):
 
 # --------------------------------------------------------------- render
 def _find_font(candidates):
+    candidates=[os.path.expanduser(c) for c in candidates]
     for c in candidates:
         if "*" in c:
             hits = sorted(glob.glob(c, recursive=True))
@@ -3042,10 +3043,12 @@ MY_FONT = _find_font([
     "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Black.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Bold.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf",
+    "~/.local/share/fonts/NotoSansMyanmar*.ttf",
     "/usr/share/fonts/**/NotoSansMyanmar*.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"])
 LA_FONT = _find_font([
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "~/.local/share/fonts/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/**/DejaVuSans-Bold.ttf"]) or MY_FONT
 
 
@@ -4961,7 +4964,7 @@ def _completeness_gate(video, segs, speech):
                 clip, word_timestamps=True, vad_filter=True,
                 beam_size=1, best_of=1, temperature=0,
                 condition_on_previous_text=False)
-            core, texts = [], []
+            core, texts, core_words = [], [], []
             for x in asr_segs:
                 texts.append(x.text.strip())
                 for y in (x.words or []):
@@ -4969,6 +4972,9 @@ def _completeness_gate(video, segs, speech):
                     ws, we = y.start + s0, y.end + s0
                     if t and min(we, e) - max(ws, s) > 0:
                         core.append(t)
+                        core_words.append({"word": y.word.strip(),
+                                           "start": round(ws, 3),
+                                           "end": round(we, 3)})
             near = Counter()
             for c in segs:
                 if c["end"] >= s - 4.0 and c["start"] <= e + 4.0:
@@ -4985,6 +4991,7 @@ def _completeness_gate(video, segs, speech):
             if len(novel) >= 2 and len(set(novel)) >= 2:
                 confirmed.append({
                     "start": s, "end": e, "novel": novel,
+                    "words": core_words,
                     "text": " ".join(texts).strip()})
                 print(f"completeness gate CONFIRMED "
                       f"[{s:.1f}-{e:.1f}s] novel={novel} "
@@ -4998,6 +5005,89 @@ def _completeness_gate(video, segs, speech):
         print("completeness gate skipped (fail-open):", e,
               flush=True)
         return []
+
+
+def _gate_autorepair(video, segs, missing, system_text):
+    """Auto-fill gate-confirmed missing dialogue (2026-12-24):
+    gate ASR text -> Gemini natural Burmese with neighbour
+    context (pronouns by context, male->male မင်း never နင်,
+    Sir stays Sir, no ၊/။, names English) -> insert cue timed
+    by the phone-approved sample v3 method for isolated cues:
+    start = max(base.en first word +0.18, band onset -0.05),
+    end = last word +0.15, min 0.9s, clamped vs neighbours.
+    Returns (segs, filled_count). Raises on translate failure
+    so caller can fail honestly instead of publishing gaps."""
+    if not missing:
+        return segs, 0
+    segs = sorted((dict(x) for x in segs),
+                  key=lambda x: x["start"])
+    extra = ("\nAUTO-FILL missing lines: translate ONLY the "
+             "line after 'LINE:'; context lines are for pronoun/"
+             "speaker context only, do not translate them. "
+             "Pronouns by context: male to male use မင်း, "
+             "never နင်; girl/woman to boy နင် or ရှင်; "
+             "respectful ခင်ဗျား/ဦး only where fitting; "
+             "unclear drop pronoun. English 'Sir' stays 'Sir'. "
+             "Names/places stay in English letters. No ၊ or ။ "
+             "punctuation. Natural spoken Burmese, short.")
+    lines = []
+    for m in missing:
+        before = [c for c in segs if c["end"] <= m["start"]][-2:]
+        after = [c for c in segs if c["start"] >= m["end"]][:2]
+        ctx = " / ".join(
+            f"{c.get('en','')} = {c.get('my','')}"
+            for c in before + after)
+        lines.append(f"CONTEXT: {ctx}\nLINE: {m['text']}")
+    mys = gemini_translate(lines, system_text + extra)
+    # speech-band onset witness (sample v3), fail-open
+    db = None
+    try:
+        from timing_v3 import load_wav_16k_mono, band_db, band_onset
+        wav = WORK / "vad_16k.wav"
+        if wav.exists():
+            db = band_db(load_wav_16k_mono(str(wav)))
+    except Exception as e:
+        print("gate autorepair: no band witness:", e, flush=True)
+        band_onset = None
+    filled = 0
+    for m, my in zip(missing, mys):
+        my = clean_my(my or "")
+        if not my:
+            continue
+        words = m.get("words") or []
+        if words:
+            start = words[0]["start"] + 0.18
+            end = words[-1]["end"] + 0.15
+        else:
+            start, end = m["start"], m["end"]
+        if db is not None and band_onset is not None:
+            try:
+                on = band_onset(db, start - 0.18)
+                if on is not None:
+                    start = max(start, on - 0.05)
+            except Exception:
+                pass
+        # clamp vs neighbours, readable minimum, no overlaps
+        prev_end = max([c["end"] for c in segs
+                        if c["end"] <= m["start"]] or [0.0])
+        next_start = min([c["start"] for c in segs
+                          if c["start"] >= m["end"]]
+                         or [end + 10.0])
+        start = max(start, prev_end + 0.04, m["start"] - 0.3)
+        end = max(end, start + 0.9)
+        end = min(end, next_start - 0.04) if next_start > start + 0.4 else end
+        if end <= start + 0.05:
+            continue
+        segs.append({"start": round(start, 3),
+                     "end": round(end, 3),
+                     "en": m["text"], "my": my})
+        filled += 1
+        print(f"gate autorepair FILLED [{start:.1f}-{end:.1f}s] "
+              f"{m['text'][:60]!r} -> {my[:60]!r}", flush=True)
+    segs = _clean_segs(_split_long_segs(segs), fix_timing=True)
+    print(f"gate autorepair: filled {filled}/{len(missing)}",
+          flush=True)
+    return segs, filled
 
 
 # ------------------------------------------------- timing v3 (opt-in)
@@ -5786,6 +5876,23 @@ def main_draft():
         if not _speech:
             _speech, _weak = _vad_speech_intervals(video)
         _missing = _completeness_gate(video, segs, _speech)
+        for _round in range(2):
+            if not _missing:
+                break
+            print(f"gate autorepair round {_round+1}: "
+                  f"{len(_missing)} missing", flush=True)
+            try:
+                segs, _filled = _gate_autorepair(
+                    video, segs, _missing, system_text)
+            except Exception as e:
+                print("gate autorepair failed:", e, flush=True)
+                break
+            if not _filled:
+                break
+            if ckpt_rel is not None:
+                _ckpt_upload(ckpt_rel, "aligned-segs.json",
+                             {"src_url": SRC_URL, "segs": segs})
+            _missing = _completeness_gate(video, segs, _speech)
         if _missing:
             _lines = "\n".join(
                 f"{int(m['start'] // 60)}:"
