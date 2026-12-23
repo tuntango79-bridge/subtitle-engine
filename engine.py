@@ -38,6 +38,24 @@ import requests
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
+# Groq key rotation (2026-12-24): GROQ_API_KEYS comma list and/or
+# GROQ_API_KEY_2.._4, same pattern as Gemini keys. One key today;
+# extra keys (separate orgs) multiply quota with no code change.
+_GROQ_KEYS = [k.strip() for k in
+              os.environ.get("GROQ_API_KEYS", "").split(",") if k.strip()]
+for _n in ["GROQ_API_KEY"] + [f"GROQ_API_KEY_{i}" for i in range(2, 5)]:
+    _k = os.environ.get(_n, "")
+    if _k and _k not in _GROQ_KEYS:
+        _GROQ_KEYS.append(_k)
+# Groq audio quota is PER MODEL per org. Free tier was cut ~2026-12-15
+# to 1,800 audio-sec/hour + 7,200/day per model (was 7,200/28,800):
+# 7 chunks x ~260 s (240 core + 20 overlap) exhausts one model-hour
+# (job d2489599dd stopped at ASR 7/12). whisper-large-v3-turbo has
+# its OWN allowance and near-large quality, so chunks alternate
+# models from the start: 3,600 audio-sec/hour, 14,400/day per key.
+_GROQ_MODELS = [m.strip() for m in os.environ.get(
+    "GROQ_MODELS", "whisper-large-v3,whisper-large-v3-turbo"
+).split(",") if m.strip()] or ["whisper-large-v3"]
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 GH_TOKEN = os.environ.get("GH_TOKEN", "")
@@ -1550,9 +1568,9 @@ def push_previews_pages(paths):
 
 
 # ------------------------------------------------------------------ ASR
-# Groq free tier (whisper-large-v3): 20 RPM, 2,000 RPD, 7,200 audio
-# seconds/hour, 28,800 audio seconds/day (org-level). A 240 s chunk
-# costs 240 audio-seconds, so 8 parallel chunks + retries can trip
+# Groq free tier (per whisper model, org-level; cut ~2026-12-15):
+# 10 RPM, 100 RPD, 1,800 audio seconds/hour, 7,200/day. A 240 s
+# chunk costs ~260 audio-seconds with overlap, so 7 chunks trip
 # the per-minute / per-hour limits even when the day is fine — the
 # old code retried 3x at 15/30 s and then failed the whole film.
 # Now: start at 4 parallel, halve on every 429, honour Retry-After,
@@ -1680,13 +1698,13 @@ class _AdaptiveLimiter:
             self.cond.notify_all()
 
 
-def groq_transcribe(wav_path, prompt=""):
+def groq_transcribe(wav_path, prompt="", model=None, key=None):
     """One Groq transcription attempt. Raises GroqHTTPError (with
     Retry-After/headers/body) on any non-200 instead of the bare
     raise_for_status that hid WHY a 429 happened."""
     file_bytes = pathlib.Path(wav_path).read_bytes()
     files = {"file": ("audio.ogg", file_bytes, "audio/ogg")}
-    data = {"model": "whisper-large-v3", "response_format": "verbose_json",
+    data = {"model": model or _GROQ_MODELS[0], "response_format": "verbose_json",
             "language": "en", "temperature": "0",
             "timestamp_granularities[]": ["word", "segment"]}
     if prompt:
@@ -1695,7 +1713,7 @@ def groq_transcribe(wav_path, prompt=""):
         data["prompt"] = prompt[:800]
     r = requests.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
-        headers={"Authorization": f"Bearer {GROQ_KEY}", "User-Agent": UA},
+        headers={"Authorization": f"Bearer {key or GROQ_KEY}", "User-Agent": UA},
         files=files, data=data, timeout=300)
     if r.status_code != 200:
         hdrs = {k.lower(): v for k, v in r.headers.items()}
@@ -1714,18 +1732,27 @@ def _groq_chunk_with_retries(part_wav, limiter, idx, prompt=""):
     last = None
     for attempt in range(_GROQ_MAX_ATTEMPTS):
         limiter.acquire()
+        # Alternate model (own quota pool) and key by chunk, and move
+        # to the next pool on every retry: a 429 on one model/key
+        # must not wait while another pool still has allowance.
+        model = _GROQ_MODELS[(idx + attempt) % len(_GROQ_MODELS)]
+        key = (_GROQ_KEYS[(idx + attempt) % len(_GROQ_KEYS)]
+               if _GROQ_KEYS else GROQ_KEY)
         try:
-            return groq_transcribe(part_wav, prompt)
+            return groq_transcribe(part_wav, prompt, model=model, key=key)
         except GroqHTTPError as e:
             last = e
             print(f"ASR chunk {idx} attempt {attempt + 1}/"
                   f"{_GROQ_MAX_ATTEMPTS}: {e}", flush=True)
             if e.status == 429:
+                pools = len(_GROQ_MODELS) * max(1, len(_GROQ_KEYS))
                 if (e.kind in ("hourly", "daily")
-                        and (e.retry_after or 0) > _GROQ_QUOTA_WAIT_S):
-                    raise  # quota wall: minutes of waiting won't fix
-                wait = max(e.retry_after or 0,
-                           min(240, 15 * 2 ** attempt))
+                        and (e.retry_after or 0) > _GROQ_QUOTA_WAIT_S
+                        and attempt >= pools - 1):
+                    raise  # every pool walled: waiting won't fix
+                wait = (2 if attempt < pools - 1 else
+                        max(e.retry_after or 0,
+                            min(240, 15 * 2 ** attempt)))
                 wait += random.uniform(0, 5)
                 limiter.on_429(wait)
             elif e.status >= 500:
