@@ -24,9 +24,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install ffmpeg + requests
+      - name: Cache ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/.ffmpeg-static
+          key: ffmpeg-static-amd64-v1
+      - name: Ensure ffmpeg + requests (no apt)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          if ! command -v ffmpeg >/dev/null; then
+            if [ ! -x ~/.ffmpeg-static/ffmpeg ]; then
+              mkdir -p ~/.ffmpeg-static
+              curl -sL https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz -o /tmp/ffmpeg.tar.xz
+              tar -xJf /tmp/ffmpeg.tar.xz -C ~/.ffmpeg-static --strip-components=1
+            fi
+            echo "$HOME/.ffmpeg-static" >> "$GITHUB_PATH"
+          fi
           pip install requests
       - name: Cut 5min preview, send to subtitle bot (retry + flag)
         env:
