@@ -3124,29 +3124,58 @@ def apply_ocr_times(segs, ivs):
 
 
 # --------------------------------------------------------------- render
-def _find_font(candidates):
-    candidates=[os.path.expanduser(c) for c in candidates]
+_FONT_MAGIC = (b"\x00\x01\x00\x00", b"OTTO", b"ttcf", b"true")
+
+
+def _valid_font(path):
+    """True only for a real font file. A cached/downloaded font can be
+    an HTML error page saved as .ttf (curl without -f, 2026-12-24:
+    Pillow 'unknown file format' killed renders) — magic + size
+    check rejects those so selection falls through to a good font."""
+    try:
+        if os.path.getsize(path) < 50000:
+            return False
+        with open(path, "rb") as fh:
+            return fh.read(4) in _FONT_MAGIC
+    except OSError:
+        return False
+
+
+def _find_fonts(candidates):
+    """All valid fonts among candidates, in preference order."""
+    out = []
     for c in candidates:
-        if "*" in c:
-            hits = sorted(glob.glob(c, recursive=True))
-            if hits:
-                return hits[0]
-        elif os.path.exists(c):
-            return c
-    return None
+        c = os.path.expanduser(c)
+        hits = sorted(glob.glob(c, recursive=True)) if "*" in c else [c]
+        for h in hits:
+            if h not in out and _valid_font(h):
+                out.append(h)
+    return out
 
 
-MY_FONT = _find_font([
+def _find_font(candidates):
+    fonts = _find_fonts(candidates)
+    return fonts[0] if fonts else None
+
+
+_BUNDLED_FONTS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "fonts")
+MY_FONTS = _find_fonts([
     "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Black.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf",
+    os.path.join(_BUNDLED_FONTS, "NotoSansMyanmar-Bold.ttf"),
     "~/.local/share/fonts/NotoSansMyanmar*.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf",
     "/usr/share/fonts/**/NotoSansMyanmar*.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"])
-LA_FONT = _find_font([
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    os.path.join(_BUNDLED_FONTS, "DejaVuSans-Bold.ttf")])
+LA_FONTS = _find_fonts([
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    os.path.join(_BUNDLED_FONTS, "DejaVuSans-Bold.ttf"),
     "~/.local/share/fonts/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/**/DejaVuSans-Bold.ttf"]) or MY_FONT
+    "/usr/share/fonts/**/DejaVuSans-Bold.ttf"]) or MY_FONTS
+MY_FONT = MY_FONTS[0] if MY_FONTS else None
+LA_FONT = LA_FONTS[0] if LA_FONTS else MY_FONT
 
 
 def _hex_rgb(h):
@@ -3164,13 +3193,32 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
     max_w = int(video_w * 0.84)
 
     def make_fonts(size):
-        kw = {}
-        try:
-            f_my = ImageFont.truetype(MY_FONT, size,
-                                      layout_engine=ImageFont.Layout.RAQM)
-        except Exception:
-            f_my = ImageFont.truetype(MY_FONT, size)
-        f_la = ImageFont.truetype(LA_FONT, size)
+        # Try every valid candidate: a font that passes the magic
+        # check can still be truncated/corrupt for Pillow.
+        f_my = f_la = None
+        last_err = None
+        for path in MY_FONTS:
+            try:
+                f_my = ImageFont.truetype(
+                    path, size, layout_engine=ImageFont.Layout.RAQM)
+                break
+            except Exception as e:
+                last_err = e
+                try:
+                    f_my = ImageFont.truetype(path, size)
+                    break
+                except Exception as e2:
+                    last_err = e2
+        if f_my is None:
+            raise RuntimeError(f"no usable Myanmar font: {last_err}")
+        for path in LA_FONTS:
+            try:
+                f_la = ImageFont.truetype(path, size)
+                break
+            except Exception as e:
+                last_err = e
+        if f_la is None:
+            f_la = f_my
         return f_my, f_la
 
     def runs(text):
