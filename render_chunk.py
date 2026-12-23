@@ -24,6 +24,18 @@ filter/encode shape is duplicated here).
 import json, os, pathlib, subprocess, sys, urllib.request, zipfile
 
 
+def _blur_radius(blur_r, crop_h):
+    """Safe boxblur radius (sync with engine._blur_radius):
+    chroma_radius defaults to luma radius; yuv420p chroma plane
+    is crop_h/2, so radius must be < crop_h/4. Strength 70 ->
+    radius 28 over a 104px band killed job d2489599dd rc=234."""
+    try:
+        r = int(round(float(blur_r)))
+    except Exception:
+        r = 10
+    return max(1, min(r, max(1, int(crop_h) // 4 - 1)))
+
+
 
 
 def build_cmd(man, source, png_dir, out):
@@ -76,7 +88,8 @@ def build_cmd(man, source, png_dir, out):
         if layers is None:
             fc.append(f"{base}split[ba][bb]")
             fc.append(f"[bb]crop={plan['bw']}:{plan['bh']}:"
-                      f"{plan['bx']}:{plan['by']},boxblur={br}:2[blur]")
+                      f"{plan['bx']}:{plan['by']},"
+                      f"boxblur={_blur_radius(br, plan['bh'])}:2[blur]")
             fc.append(f"[ba][blur]overlay={plan['bx']}:{plan['by']}[vb]")
             base = "[vb]"
         elif layers:
@@ -85,7 +98,7 @@ def build_cmd(man, source, png_dir, out):
             cur = "[ba]"
             for i, (bx, y, bw, h, ivs) in enumerate(layers):
                 fc.append(f"[bb{i}]crop={bw}:{h}:{bx}:{y},"
-                          f"boxblur={br}:2[blur{i}]")
+                          f"boxblur={_blur_radius(br, h)}:2[blur{i}]")
                 en = "+".join(f"between(t\\,{a}\\,{b})" for a, b in ivs)
                 fc.append(f"{cur}[blur{i}]overlay={bx}:{y}:"
                           f"enable='{en}'[vb{i}]")
@@ -180,8 +193,14 @@ def render_part(man, png_dir, out):
     last_err = None
     for attempt, source in enumerate(sources):
         try:
-            subprocess.run(build_cmd(man, source, png_dir, out),
-                           check=True)
+            r = subprocess.run(build_cmd(man, source, png_dir, out),
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                # Surface ffmpeg's own reason (rc alone made job
+                # d2489599dd's boxblur failure look "unknown").
+                raise RuntimeError(
+                    f"ffmpeg rc={r.returncode}: "
+                    f"{(r.stderr or '').strip()[-800:]}")
             dur = probe_duration(out, fallback=span)
             if abs(dur - span) > max(1.5, span * 0.02):
                 raise RuntimeError(

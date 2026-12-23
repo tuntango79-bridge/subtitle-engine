@@ -3462,6 +3462,24 @@ def _blur_layers(segs, plan, w0, w1):
     return layers
 
 
+def _blur_radius(blur_r, crop_h):
+    """Safe boxblur radius for a crop of height crop_h.
+
+    boxblur's chroma_radius defaults to the luma radius, and on
+    yuv420p the chroma plane is crop_h/2 tall, so ffmpeg requires
+    radius < crop_h/4. Job d2489599dd: strength 70 scaled the
+    radius to 28 over a 104px double-line band (limit <26) and
+    every matrix part + the local fallback died rc=234
+    "Invalid chroma_param radius value 28". Clamp per layer so
+    any plan/bundle, old or new, renders."""
+    try:
+        r = int(round(float(blur_r)))
+    except Exception:
+        r = 10
+    cap = max(1, int(crop_h) // 4 - 1)
+    return max(1, min(r, cap))
+
+
 def _blur_fc(base, layers, blur_r):
     """Filter chain for cue-timed blur layers. Keep render_chunk.py
     copy in sync."""
@@ -3472,7 +3490,7 @@ def _blur_fc(base, layers, blur_r):
     cur = "[ba]"
     for i, (bx, y, bw, h, ivs) in enumerate(layers):
         fc.append(f"[bb{i}]crop={bw}:{h}:{bx}:{y},"
-                  f"boxblur={blur_r}:2[blur{i}]")
+                  f"boxblur={_blur_radius(blur_r, h)}:2[blur{i}]")
         en = "+".join(f"between(t\\,{s}\\,{e})" for s, e in ivs)
         fc.append(f"{cur}[blur{i}]overlay={bx}:{y}:"
                   f"enable='{en}'[vb{i}]")
@@ -3534,7 +3552,13 @@ def _render_plan(video, cfg, fallback=None):
             "bw": bw, "bh": bh, "band_cy": band_cy,
             "volume": cfg["volume"], "caption_bg": cfg["caption_bg"],
             "blur_single": blur_single, "blur_double": blur_double,
-            "blur_r": max(1, min(40, round(max(1, min(20, blur_single[1] // 4 - 1)) * cfg.get("blur_strength", 50) / 50))),
+            # Strength scales the radius but must never exceed the
+            # chroma limit of the thinnest band (see _blur_radius;
+            # strength 70 -> 28 killed job d2489599dd rc=234).
+            "blur_r": _blur_radius(
+                round(max(1, min(20, blur_single[1] // 4 - 1))
+                      * cfg.get("blur_strength", 50) / 50),
+                min(blur_single[1], blur_double[1])),
             "logo_x": int(W * cfg["logo_x"]),
             "logo_y": int(H * cfg["logo_y"]),
             "audio": has_audio(video)}
@@ -4314,7 +4338,9 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             print("render matrix cleanup skipped:", e, flush=True)
         return out
     except Exception as e:
+        import traceback
         print("render matrix failed, local fallback:", e, flush=True)
+        traceback.print_exc()
         return None
 
 
