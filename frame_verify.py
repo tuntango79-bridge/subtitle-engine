@@ -40,7 +40,7 @@ Exit 0 = pass, 3 = verify failed, 2 = usage/input error.
 """
 import argparse, json, pathlib, re, subprocess, sys, tempfile
 
-MASK_PASS = 0.45          # proven threshold from _verify_part_overlays
+MASK_PASS = 0.25          # light-glyph mask threshold (see _mask_score)
 MAX_CUES = 24             # sampled cue frames across the film
 MAX_GAPS = 12             # sampled gap frames
 MIN_CUE_DUR = 0.8         # shorter cues are unreliable to sample
@@ -154,6 +154,13 @@ def _mask_score(frame_img, png_path, W, H, band_cy):
             for xx in range(0, cue.width, step)
             if cp[xx, yy][3] >= 200
             and 0 <= x0 + xx < W and 0 <= y0 + yy < H]
+    # Light glyph pixels only: the thick black outline matches any
+    # dark scene (job d2489599dd gap frame scored 0.62 from a black
+    # gown with no subtitle present), while glyph colour does not
+    # (cue 0.54 vs gap 0.02 on that film).
+    light = [m for m in mask if max(m[2]) > 180]
+    if len(light) >= 50:
+        mask = light
     if not mask:
         return 1.0
     fr = frame_img
