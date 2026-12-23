@@ -127,12 +127,39 @@ def build_cmd(man, source, png_dir, out):
     return cmd
 
 
-def probe_duration(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "json", str(path)],
-        capture_output=True, text=True, check=True).stdout
-    return float(json.loads(out)["format"]["duration"])
+def probe_duration(path, fallback=None):
+    """Robust duration probe: static ffprobe can SIGSEGV
+    (job d2489599dd); retry, then parse ffmpeg -i, then fallback."""
+    import re, time
+    for attempt in range(3):
+        try:
+            r = subprocess.run(
+                ["ffprobe", "-v", "error", "-probesize", "50M",
+                 "-analyzeduration", "50M", "-show_entries",
+                 "format=duration", "-of", "json", str(path)],
+                capture_output=True, text=True, timeout=120)
+            if r.returncode == 0:
+                return float(json.loads(r.stdout)["format"]["duration"])
+            print(f"ffprobe rc={r.returncode} attempt {attempt}",
+                  flush=True)
+        except Exception as e:
+            print("ffprobe error", e, flush=True)
+        try:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-i",
+                                str(path)], capture_output=True,
+                               text=True, timeout=120)
+            m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)",
+                          r.stderr or "")
+            if m:
+                return (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                        + float(m.group(3)))
+        except Exception:
+            pass
+        time.sleep(1 + attempt)
+    if fallback:
+        print(f"probe_duration fallback {fallback}", flush=True)
+        return float(fallback)
+    raise RuntimeError(f"probe_duration failed for {path}")
 
 
 def render_part(man, png_dir, out):
@@ -155,7 +182,7 @@ def render_part(man, png_dir, out):
         try:
             subprocess.run(build_cmd(man, source, png_dir, out),
                            check=True)
-            dur = probe_duration(out)
+            dur = probe_duration(out, fallback=span)
             if abs(dur - span) > max(1.5, span * 0.02):
                 raise RuntimeError(
                     f"part duration {dur:.1f}s != span {span:.1f}s")

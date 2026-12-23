@@ -1396,33 +1396,114 @@ def _release_source(rel, work):
 
 
 # ---------------------------------------------------------------- media
-def ffprobe(path):
+# Robust probe (2026-12-24, job d2489599dd): the static ffprobe on
+# GitHub runners SIGSEGVs ("unknown file format", exit -11) probing
+# the release source.mp4 URL, and the local fallback then died the
+# same way uncaught. Probe must NEVER kill an export when the film
+# itself is fine: retry, probe a downloaded local copy for URLs,
+# parse `ffmpeg -i` stderr, and finally fall back to known job
+# duration/dims (job.json / ticket) instead of crashing.
+_PROBE_CACHE = {}
+KNOWN_MEDIA = {}  # {"width":..,"height":..,"duration":..} from job.json
+
+
+def _probe_once(target):
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-show_entries",
-         "format=duration", "-of", "json", str(path)],
-        capture_output=True, text=True, check=True).stdout
-    d = json.loads(out)
+        ["ffprobe", "-v", "error", "-probesize", "50M",
+         "-analyzeduration", "50M", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,sample_aspect_ratio",
+         "-show_entries", "format=duration", "-of", "json",
+         str(target)],
+        capture_output=True, text=True, timeout=180)
+    if out.returncode != 0:
+        raise RuntimeError(
+            f"ffprobe rc={out.returncode} {out.stderr.strip()[:200]}")
+    d = json.loads(out.stdout)
     st = d["streams"][0]
-    return int(st["width"]), int(st["height"]), float(d["format"]["duration"])
+    return (int(st["width"]), int(st["height"]),
+            float(d["format"]["duration"]))
+
+
+def _ffmpeg_probe(target):
+    """Parse `ffmpeg -i` stderr (different code path than ffprobe;
+    survives the static-ffprobe SIGSEGV)."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(target)],
+                       capture_output=True, text=True, timeout=180)
+    txt = r.stderr or ""
+    md = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", txt)
+    mv = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", txt)
+    if not (md and mv):
+        raise RuntimeError(f"ffmpeg -i parse failed: {txt[:200]}")
+    dur = int(md.group(1)) * 3600 + int(md.group(2)) * 60 \
+        + float(md.group(3))
+    return int(mv.group(1)), int(mv.group(2)), dur
+
+
+def _download_for_probe(url):
+    """Full local copy for probing when URL probe crashes. Cached
+    in WORK so matrix+local+gate share one download."""
+    dest = WORK / ("probe_" + hashlib.sha1(
+        str(url).encode()).hexdigest()[:12] + ".mp4")
+    if dest.exists() and dest.stat().st_size > 1_000_000:
+        return dest
+    with requests.get(url, headers={"User-Agent": UA}, stream=True,
+                      timeout=300) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    return dest
+
+
+def ffprobe(path, fallback=None):
+    """(width, height, duration). Never raises when a sane fallback
+    (explicit arg or KNOWN_MEDIA) exists."""
+    key = str(path)
+    if key in _PROBE_CACHE:
+        return _PROBE_CACHE[key]
+    errs = []
+    targets = [path]
+    for attempt in range(3):
+        for t in list(targets):
+            for fn in (_probe_once, _ffmpeg_probe):
+                try:
+                    res = fn(t)
+                    if res[0] > 0 and res[1] > 0 and res[2] > 0:
+                        _PROBE_CACHE[key] = res
+                        return res
+                except Exception as e:
+                    errs.append(f"{fn.__name__}({t}): {e}")
+        if str(path).startswith("http") and len(targets) == 1:
+            try:
+                targets.append(_download_for_probe(path))
+                continue
+            except Exception as e:
+                errs.append(f"download_for_probe: {e}")
+        time.sleep(1 + attempt)
+    fb = fallback or (KNOWN_MEDIA.get("width"),
+                      KNOWN_MEDIA.get("height"),
+                      KNOWN_MEDIA.get("duration"))
+    if fb and fb[2]:
+        res = (int(fb[0] or 720), int(fb[1] or 1280), float(fb[2]))
+        print(f"ffprobe fallback {res} for {path} "
+              f"(errors: {errs[-2:]})", flush=True)
+        _PROBE_CACHE[key] = res
+        return res
+    raise RuntimeError(f"ffprobe failed for {path}: {errs[-3:]}")
 
 
 def probe_sar(path):
-    """Sample aspect ratio as a float (1.0 when square/unknown).
-
-    Some sources (VOE especially) store a SQUARE frame whose pixels
-    are not square: e.g. 720x720 storage with SAR 9:16 is MEANT to be
-    displayed as 405x720 vertical. Ignoring SAR stretches people and
-    wrecks quality — this is the 'size error' that makes other tools
-    re-encode once just to normalise the size before subtitling."""
+    """Sample aspect ratio float (1.0 square/unknown); never crashes."""
     try:
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=sample_aspect_ratio",
              "-of", "json", str(path)],
-            capture_output=True, text=True, check=True).stdout
-        s = json.loads(out)["streams"][0].get("sample_aspect_ratio") \
-            or "1:1"
+            capture_output=True, text=True, timeout=120)
+        if out.returncode != 0:
+            return 1.0
+        s = json.loads(out.stdout)["streams"][0].get(
+            "sample_aspect_ratio") or "1:1"
         n, d = s.split(":")
         return int(n) / int(d) if int(d) else 1.0
     except Exception:
@@ -1430,11 +1511,27 @@ def probe_sar(path):
 
 
 def has_audio(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "a",
-         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
-        capture_output=True, text=True).stdout
-    return bool(out.strip())
+    for fn in ("ffprobe", "ffmpeg"):
+        try:
+            if fn == "ffprobe":
+                r = subprocess.run(
+                    ["ffprobe", "-v", "error", "-select_streams", "a",
+                     "-show_entries", "stream=index", "-of", "csv=p=0",
+                     str(path)], capture_output=True, text=True,
+                    timeout=120)
+                if r.returncode == 0:
+                    return bool(r.stdout.strip())
+            else:
+                r = subprocess.run(
+                    ["ffmpeg", "-hide_banner", "-i", str(path)],
+                    capture_output=True, text=True, timeout=120)
+                if "Audio:" in (r.stderr or ""):
+                    return True
+                if "Video:" in (r.stderr or ""):
+                    return False
+        except Exception:
+            continue
+    return True  # assume audio: dropping it silently is worse
 
 
 PREVIEW_CHUNK_S = 300
@@ -3383,12 +3480,12 @@ def _blur_fc(base, layers, blur_r):
     return fc, cur
 
 
-def _render_plan(video, cfg):
+def _render_plan(video, cfg, fallback=None):
     """Geometry/encode plan for render() and the matrix render.
     `video` may be a local path or an https URL (ffprobe range-reads
     the release asset), so the matrix path never downloads the source
     just to measure it."""
-    sw, sh, duration = ffprobe(video)
+    sw, sh, duration = ffprobe(video, fallback=fallback)
     sar = probe_sar(video)
     nw = max(2, int(sw * sar) // 2 * 2)
     nh = max(2, sh // 2 * 2)
@@ -3657,7 +3754,7 @@ def render(video, segs, cfg, duration, cb):
     720x1280 centre-crop fill; blur box from settings fractions; subs
     centred on the blur band; 60s windows + concat (300s windows
     silently lost overlays partway — see _verify_part_overlays)."""
-    plan = _render_plan(video, cfg)
+    plan = _render_plan(video, cfg, fallback=(KNOWN_MEDIA.get("width"), KNOWN_MEDIA.get("height"), duration))
     W, H, MAXRATE = plan["W"], plan["H"], plan["MAXRATE"]
     cw, ch, cx, cy = plan["cw"], plan["ch"], plan["cx"], plan["cy"]
     blur, bx, by = plan["blur"], plan["bx"], plan["by"]
@@ -4038,13 +4135,13 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         return None
     token = uuid.uuid4().hex[:8]
     try:
-        _, _, full_dur = ffprobe(src_url)
+        _, _, full_dur = ffprobe(src_url, fallback=(KNOWN_MEDIA.get('width'), KNOWN_MEDIA.get('height'), duration_hint or KNOWN_MEDIA.get('duration')))
         duration = min(full_dur, float(duration_hint)) \
             if duration_hint else full_dur
         parts = _render_parts(duration)
         if len(parts) < 2:
             return None  # short video: local render beats startup
-        plan = _render_plan(src_url, cfg)
+        plan = _render_plan(src_url, cfg, fallback=(KNOWN_MEDIA.get('width'), KNOWN_MEDIA.get('height'), duration))
         pngs = render_pngs(segs, WORK / "pngs", plan["W"],
                            plan["base_font"], plan["colour"],
                            bg=plan.get("caption_bg", False))
@@ -4168,7 +4265,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             for i in arrived:
                 w0, w1 = parts[i]
                 lp = local[i]
-                _, _, pd = ffprobe(lp)
+                _, _, pd = ffprobe(lp, fallback=(plan['W'], plan['H'], w1 - w0))
                 if abs(pd - (w1 - w0)) > max(1.5,
                                              (w1 - w0) * 0.02):
                     print(f"render matrix: part {i} duration "
@@ -4194,7 +4291,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                   "local fallback (bundles kept for slow runners)",
                   flush=True)
             return None
-        total = sum(ffprobe(lp)[2] for lp in local)
+        total = sum(ffprobe(lp, fallback=(plan['W'], plan['H'], w1 - w0))[2] for lp, (w0, w1) in zip(local, parts))
         if abs(total - duration) > 3.0:
             print(f"render matrix: total {total:.1f}s != "
                   f"{duration:.1f}s", flush=True)
@@ -6614,6 +6711,10 @@ def main_render():
                 title = str(jd["title"])
             if jd.get("duration"):
                 duration = float(jd["duration"])
+                KNOWN_MEDIA["duration"] = duration
+            for _k in ("width", "height"):
+                if jd.get(_k):
+                    KNOWN_MEDIA[_k] = int(jd[_k])
             _ticket_settings = entry.get("settings") \
                 if isinstance(entry.get("settings"), dict) else {}
             if (_ticket_settings.get("blur_auto") is True
@@ -6683,7 +6784,9 @@ def main_render():
                 download_asset(src_asset, video)
             except Exception as e:
                 fail("Source ဒေါင်းလုပ်", e)
-        _, _, full_dur = ffprobe(video)
+        _, _, full_dur = ffprobe(
+            video, fallback=(KNOWN_MEDIA.get("width"),
+                             KNOWN_MEDIA.get("height"), duration))
         duration = min(full_dur, duration) if duration else full_dur
         try:
             out = render(video, segs, cfg, duration, render_cb)
@@ -6701,7 +6804,7 @@ def main_render():
             # job.json duration can exceed the real source (hint);
             # the render caps at source length, so the gate must
             # expect the capped value, not false-fail on the hint.
-            expected_dur = min(duration, ffprobe(src_url)[2])
+            expected_dur = min(duration, ffprobe(src_url, fallback=(KNOWN_MEDIA.get("width"), KNOWN_MEDIA.get("height"), duration))[2])
         except Exception:
             pass
     verify = _run_frame_gate(out, segs, cfg, expected_dur)

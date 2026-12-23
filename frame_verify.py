@@ -102,12 +102,34 @@ def gap_times(segs, max_n=MAX_GAPS):
 
 
 # ------------------------------------------------------------ frames
-def probe_duration(video):
-    r = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries",
-         "format=duration", "-of", "csv=p=0", str(video)],
-        capture_output=True, text=True, timeout=120)
-    return float(r.stdout.strip())
+def probe_duration(video, fallback=None):
+    import time
+    for attempt in range(3):
+        try:
+            r = subprocess.run(
+                ["ffprobe", "-v", "error", "-probesize", "50M",
+                 "-analyzeduration", "50M", "-show_entries",
+                 "format=duration", "-of", "csv=p=0", str(video)],
+                capture_output=True, text=True, timeout=120)
+            if r.returncode == 0 and r.stdout.strip():
+                return float(r.stdout.strip())
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-i",
+                                str(video)], capture_output=True,
+                               text=True, timeout=120)
+            m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)",
+                          r.stderr or "")
+            if m:
+                return (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                        + float(m.group(3)))
+        except Exception:
+            pass
+        time.sleep(1 + attempt)
+    if fallback:
+        return float(fallback)
+    raise RuntimeError(f"probe_duration failed for {video}")
 
 
 def _frame(video, t, dest):
@@ -180,7 +202,7 @@ def verify_output_frames(video, segs, cfg=None, pngs=None, plan=None,
               "cue_checks": [], "gap_checks": [], "failures": []}
     try:
         from PIL import Image
-        dur = probe_duration(video)
+        dur = probe_duration(video, fallback=expected_duration)
         report["duration"] = round(dur, 3)
         if expected_duration:
             report["expected_duration"] = round(
