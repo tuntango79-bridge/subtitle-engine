@@ -66,7 +66,7 @@ jobs:
           path: |
             ~/.ffmpeg-static
             ~/.local/share/fonts
-          key: ffmpeg-fonts-v1
+          key: ffmpeg-fonts-v2
       - name: Ensure ffmpeg + fonts (no apt)
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
@@ -78,8 +78,33 @@ jobs:
             echo "$HOME/.ffmpeg-static" >> "$GITHUB_PATH"
           fi
           mkdir -p ~/.local/share/fonts
-          [ -f ~/.local/share/fonts/NotoSansMyanmar-Bold.ttf ] || curl -sL -o ~/.local/share/fonts/NotoSansMyanmar-Bold.ttf https://github.com/google/fonts/raw/main/ofl/notosansmyanmar/NotoSansMyanmar%5Bwght%5D.ttf
-          [ -f ~/.local/share/fonts/DejaVuSans-Bold.ttf ] || curl -sL -o ~/.local/share/fonts/DejaVuSans-Bold.ttf https://github.com/dejavu-fonts/dejavu-fonts/raw/main/ttf/DejaVuSans-Bold.ttf
+          # Validate magic+size: curl without -f once saved an HTML
+          # error page as .ttf and cache v1 kept it forever, killing
+          # renders with Pillow "unknown file format" (2026-12-24).
+          valid_font() {
+            [ -f "$1" ] || return 1
+            [ "$(stat -c%s "$1")" -gt 50000 ] || return 1
+            magic=$(head -c4 "$1" | od -An -tx1 | tr -d ' \n')
+            [ "$magic" = "00010000" ] || [ "$magic" = "4f54544f" ] || [ "$magic" = "74746366" ]
+          }
+          ensure_font() {
+            dest="$1"; shift
+            valid_font "$dest" && return 0
+            rm -f "$dest"
+            for url in "$@"; do
+              if curl -fsSL --retry 3 --retry-delay 3 -o "$dest.tmp" "$url" && valid_font "$dest.tmp"; then
+                mv "$dest.tmp" "$dest"; return 0
+              fi
+              rm -f "$dest.tmp"
+            done
+            echo "font download failed: $dest (bundled fonts/ fallback will be used)"
+          }
+          ensure_font ~/.local/share/fonts/NotoSansMyanmar-Bold.ttf \
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansmyanmar/NotoSansMyanmar%5Bwght%5D.ttf" \
+            "https://github.com/google/fonts/raw/main/ofl/notosansmyanmar/NotoSansMyanmar%5Bwght%5D.ttf"
+          ensure_font ~/.local/share/fonts/DejaVuSans-Bold.ttf \
+            "https://raw.githubusercontent.com/dejavu-fonts/dejavu-fonts/main/ttf/DejaVuSans-Bold.ttf" \
+            "https://github.com/dejavu-fonts/dejavu-fonts/raw/main/ttf/DejaVuSans-Bold.ttf"
           fc-cache -f ~/.local/share/fonts >/dev/null 2>&1 || true
           ffmpeg -version | head -1 || ~/.ffmpeg-static/ffmpeg -version | head -1
       - name: Install Python deps
@@ -95,6 +120,12 @@ jobs:
           key: scicom-v2
           restore-keys: |
             scicom-
+      - name: Mask tokens
+        env:
+          TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN || vars.TELEGRAPH_TOKEN }}
+        run: |
+          [ -n "$TELEGRAPH_TOKEN" ] && echo "::add-mask::$TELEGRAPH_TOKEN"
+          true
       - name: Run subtitle engine
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
@@ -118,7 +149,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           TICKET_TS: ${{ inputs.ticket_ts }}
           FORCE_RUN: ${{ inputs.force_run }}
-          TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
+          TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN || vars.TELEGRAPH_TOKEN }}
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           STATUS_PATH: ${{ vars.STATUS_PATH }}

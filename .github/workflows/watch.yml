@@ -33,12 +33,18 @@ jobs:
           key: watch-state-${{ github.run_id }}
           restore-keys: |
             watch-state-
+      - name: Mask tokens
+        env:
+          TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN || vars.TELEGRAPH_TOKEN }}
+        run: |
+          [ -n "$TELEGRAPH_TOKEN" ] && echo "::add-mask::$TELEGRAPH_TOKEN"
+          true
       - name: Watch one pass, then self-chain
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
+          TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN || vars.TELEGRAPH_TOKEN }}
           STATUS_PATH: ${{ vars.STATUS_PATH }}
           EXPORTS_PATH: ${{ vars.EXPORTS_PATH }}
           JOBS_PATH: ${{ vars.JOBS_PATH }}

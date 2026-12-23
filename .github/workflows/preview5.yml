@@ -40,10 +40,16 @@ jobs:
             echo "$HOME/.ffmpeg-static" >> "$GITHUB_PATH"
           fi
           pip install requests
+      - name: Mask tokens
+        env:
+          TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN || vars.TELEGRAPH_TOKEN }}
+        run: |
+          [ -n "$TELEGRAPH_TOKEN" ] && echo "::add-mask::$TELEGRAPH_TOKEN"
+          true
       - name: Cut 5min preview, send to subtitle bot (retry + flag)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN }}
+          TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN || vars.TELEGRAPH_TOKEN }}
           STATUS_PATH: ${{ vars.STATUS_PATH }}
           GH_REPO: ${{ github.repository }}
           JOB_ID: ${{ inputs.job_id }}
