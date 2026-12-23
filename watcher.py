@@ -24,6 +24,11 @@ REF = os.environ.get("GH_REF", "main")
 TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
 EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
 JOBS_PATH = os.environ.get("JOBS_PATH", "")
+# Status page (already passed by watch.yml): checked BEFORE every
+# dispatch so a ticket a live/finished run already owns is never
+# dispatched twice (2026-12-23 duplicate draft/export runs).
+STATUS_PATH = os.environ.get("STATUS_PATH", "")
+CLAIM_STALE_S = 300
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 # The ?v= busts Telegram WebView's hard page cache: bump SETUP_VER
 # whenever the Mini App page changes materially, and the menu
@@ -102,23 +107,118 @@ def setup_once():
 
 
 def _read_tg_page(path):
-    r = requests.get(f"https://api.telegra.ph/getPage/{path}",
-                     params={"return_content": "true"}, timeout=30)
-    d = r.json()
-    if not d.get("ok"):
+    """Page JSON, or None on ANY failure. Write-back callers must
+    treat None as "do not write": writing a stale/empty snapshot
+    over the exports/jobs page is how tickets got pruned by an
+    unrelated publish (2026-12-23)."""
+    try:
+        r = requests.get(f"https://api.telegra.ph/getPage/{path}",
+                         params={"return_content": "true"},
+                         timeout=30)
+        d = r.json()
+        if not d.get("ok"):
+            return None
+        text = ""
+
+        def walk(nodes):
+            nonlocal text
+            for n in nodes or []:
+                if isinstance(n, str):
+                    text += n
+                elif isinstance(n, dict):
+                    walk(n.get("children"))
+
+        walk(d["result"].get("content"))
+        return json.loads(html.unescape(text).strip())
+    except Exception as e:
+        print("telegraph page read failed:", path, e, flush=True)
         return None
-    text = ""
 
-    def walk(nodes):
-        nonlocal text
-        for n in nodes or []:
-            if isinstance(n, str):
-                text += n
-            elif isinstance(n, dict):
-                walk(n.get("children"))
 
-    walk(d["result"].get("content"))
-    return json.loads(html.unescape(text).strip())
+# ------------------------------------------- duplicate-dispatch guard
+def _load_status():
+    """{job_id: status entry}, {} when no status store configured,
+    None when configured but unreadable (caller skips dispatch
+    this pass rather than risk a duplicate; next pass retries)."""
+    if not (TELEGRAPH_TOKEN and STATUS_PATH):
+        return {}
+    arr = _read_tg_page(STATUS_PATH)
+    if not isinstance(arr, list):
+        return None
+    return {str(e.get("id")): e for e in arr
+            if isinstance(e, dict) and e.get("id") is not None}
+
+
+def _dispatch_blocked(status, job_id, mode, ticket_ts, now=None):
+    """Reason not to dispatch, or None. Mirrors engine claim:
+    same ticket already terminal, or a live run owns this
+    job+stage for THIS ticket. A newer ticket is never blocked
+    (workflow concurrency queues it behind the running one)."""
+    entry = (status or {}).get(str(job_id))
+    if not entry:
+        return None
+    ts = str(ticket_ts or "")
+    if ts and mode == "render" and entry.get("stage") == "done" \
+            and str(entry.get("done_ticket_ts") or "") == ts:
+        return "export ticket already done"
+    if ts and mode == "draft" \
+            and entry.get("stage") in ("draft", "done") \
+            and str(entry.get("draft_ticket_ts") or "") == ts:
+        return "draft ticket already done"
+    try:
+        fresh = (now or time.time()) - float(
+            entry.get("heartbeat_at") or 0) < CLAIM_STALE_S
+    except Exception:
+        fresh = False
+    if fresh and entry.get("owner_stage") == mode \
+            and entry.get("owner_run"):
+        owner_ts = str(entry.get("ticket_ts") or "")
+        if not ts or not owner_ts or owner_ts == ts:
+            return f"live run {entry.get('owner_run')} owns {mode}"
+    return None
+
+
+def _ticket_key(e):
+    return (str(e.get("job_id") or ""), str(e.get("ts") or ""))
+
+
+def _merge_sent(latest, sent_keys):
+    """Mark sent on the LATEST page entries only; entries added
+    since our snapshot (app publish) are preserved untouched."""
+    out = []
+    for e in latest or []:
+        if isinstance(e, dict) and _ticket_key(e) in sent_keys:
+            e = {**e, "sent": True}
+        out.append(e)
+    return out
+
+
+def _write_back_merged(path, title, sent_keys):
+    """Read-merge-retry write-back of sent flags. Never writes a
+    stale snapshot: re-reads the page, merges only our sent flags
+    onto it, writes, verifies. Returns True when verified."""
+    if not sent_keys:
+        return True
+    for attempt in range(3):
+        latest = _read_tg_page(path)
+        if not isinstance(latest, list):
+            time.sleep(2 + attempt * 3)
+            continue
+        if not _write_tg_page(path, title,
+                              _merge_sent(latest, sent_keys)):
+            time.sleep(2 + attempt * 3)
+            continue
+        check = _read_tg_page(path)
+        if isinstance(check, list) and all(
+                e.get("sent") for e in check
+                if isinstance(e, dict)
+                and _ticket_key(e) in sent_keys):
+            return True
+        print("write-back clobbered, re-merging", path,
+              f"(attempt {attempt + 1})", flush=True)
+        time.sleep(1 + attempt * 2)
+    print("write-back FAILED after retries:", path, flush=True)
+    return False
 
 
 def _write_tg_page(path, title, entries):
@@ -160,108 +260,120 @@ def poll_jobs():
     App wrote to the JOBS_PATH Telegraph page (his 2026-12-02 ask:
     start work from inside the app, no bot-chat pasting). Only
     requests with a verified Telegram initData are honoured, so
-    the Gemini quota cannot be burned by a forged page entry."""
+    the Gemini quota cannot be burned by a forged page entry.
+    A ticket is marked sent ONLY when its dispatch succeeded or
+    the status page proves a run already owns/finished it."""
     if not (TELEGRAPH_TOKEN and JOBS_PATH):
         return
     try:
         entries = _read_tg_page(JOBS_PATH)
         if not isinstance(entries, list):
             return
-        changed = False
+        status = _load_status()
+        if status is None:
+            print("jobs poll skipped: status unreadable, "
+                  "not risking duplicate dispatch", flush=True)
+            return
+        sent_keys = set()
         for e in entries:
-            if isinstance(e, dict) and not e.get("sent"):
-                user = _verify_init_data(e.get("init") or "")
-                url = (e.get("url") or "").strip()
-                if user and re.match(r"https?://\S+$", url):
-                    print("job from user:", user.get("id"),
-                          user.get("username"), url[:60], flush=True)
-                    # Mini App supplies job_id so it can poll that
-                    # project's % from the moment it is submitted.
-                    jid = str(e.get("job_id") or "")
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{4,32}", jid):
-                        jid = uuid.uuid4().hex[:10]
-                    gh_dispatch("process.yml",
-                                {"src_url": url,
-                                 "chat_id": str(user.get("id")),
-                                 "message_id": "",
-                                 "job_id": jid,
-                                 "mode": "draft"})
-                else:
-                    print("job rejected (unverified or bad url)",
-                          flush=True)
-                e["sent"] = True
-                changed = True
-        if changed:
+            if not (isinstance(e, dict) and not e.get("sent")):
+                continue
+            user = _verify_init_data(e.get("init") or "")
+            url = (e.get("url") or "").strip()
+            if not (user and re.match(r"https?://\S+$", url)):
+                print("job rejected (unverified or bad url)",
+                      flush=True)
+                sent_keys.add(_ticket_key(e))  # poison: drop it
+                continue
+            jid = str(e.get("job_id") or "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,32}", jid):
+                jid = uuid.uuid4().hex[:10]
+            blocked = _dispatch_blocked(status, jid, "draft",
+                                         e.get("ts"))
+            if blocked:
+                print(f"job {jid} dispatch suppressed: {blocked}",
+                      flush=True)
+                sent_keys.add(_ticket_key(e))
+                continue
+            print("job from user:", user.get("id"),
+                  user.get("username"), url[:60], flush=True)
+            code = gh_dispatch(
+                "process.yml",
+                {"src_url": url, "chat_id": str(user.get("id")),
+                 "message_id": "", "job_id": jid, "mode": "draft",
+                 "ticket_ts": str(e.get("ts") or "")})
+            if code in (200, 204):
+                sent_keys.add(_ticket_key(e))
+            else:
+                print(f"job {jid} dispatch HTTP {code}; ticket "
+                      "left unsent for next pass", flush=True)
+        if sent_keys:
             print("jobs page write-back:",
-                  _write_tg_page(JOBS_PATH, "Subtitle-Jobs-12-02",
-                                 entries), flush=True)
+                  _write_back_merged(JOBS_PATH,
+                                     "Subtitle-Jobs-12-02",
+                                     sent_keys), flush=True)
     except Exception as e:
         print("jobs poll skipped:", e, flush=True)
 
-
 def poll_exports():
     """Dispatch a render job for every unsent export ticket on the
-    EXPORTS_PATH Telegraph page, then mark them sent and write the
-    page back. Any failure is swallowed — polling must never kill
-    the watch loop."""
+    EXPORTS_PATH Telegraph page. Sent flags are written back with
+    read-merge-retry (never a stale snapshot), a ticket is marked
+    sent only on dispatch success or proven ownership, and the
+    status page is checked before dispatch so the same ticket is
+    never rendered twice. Any failure is swallowed — polling must
+    never kill the watch loop."""
     if not (TELEGRAPH_TOKEN and EXPORTS_PATH):
         return
     try:
-        r = requests.get(
-            f"https://api.telegra.ph/getPage/{EXPORTS_PATH}",
-            params={"return_content": "true"}, timeout=30)
-        d = r.json()
-        if not d.get("ok"):
-            print("exports getPage not ok", flush=True)
-            return
-        text = ""
-
-        def walk(nodes):
-            nonlocal text
-            for n in nodes or []:
-                if isinstance(n, str):
-                    text += n
-                elif isinstance(n, dict):
-                    walk(n.get("children"))
-
-        walk(d["result"].get("content"))
-        entries = json.loads(html.unescape(text).strip())
+        entries = _read_tg_page(EXPORTS_PATH)
         if not isinstance(entries, list):
-            return
-        changed = False
-        for e in entries:
-            if isinstance(e, dict) and not e.get("sent"):
-                # Owner lock: render only the owner's own tickets
-                # (an empty chat_id is the owner's browser fallback).
-                if str(e.get("chat_id") or "") not in ("",
-                                                       str(OWNER_ID)):
-                    e["sent"] = True
-                    changed = True
-                    continue
-                gh_dispatch("process.yml",
-                            {"job_id": str(e.get("job_id", "")),
-                             "chat_id": str(e.get("chat_id") or ""),
-                             "message_id": "", "src_url": "",
-                             "mode": "render"})
-                e["sent"] = True
-                changed = True
-        if changed:
-            content = json.dumps(
-                [{"tag": "pre",
-                  "children": [json.dumps(entries,
-                                          ensure_ascii=False)]}],
-                ensure_ascii=False)
-            r = requests.post(
-                "https://api.telegra.ph/editPage",
-                data={"access_token": TELEGRAPH_TOKEN,
-                      "path": EXPORTS_PATH,
-                      "title": "Subtitle-Exports-12-01",
-                      "content": content}, timeout=30)
-            print("exports page write-back:", r.json().get("ok"),
+            print("exports page unreadable; skipping pass",
                   flush=True)
+            return
+        status = _load_status()
+        if status is None:
+            print("exports poll skipped: status unreadable, "
+                  "not risking duplicate dispatch", flush=True)
+            return
+        sent_keys = set()
+        for e in entries:
+            if not (isinstance(e, dict) and not e.get("sent")):
+                continue
+            # Owner lock: render only the owner's own tickets
+            # (an empty chat_id is the owner's browser fallback).
+            if str(e.get("chat_id") or "") not in ("",
+                                                   str(OWNER_ID)):
+                sent_keys.add(_ticket_key(e))
+                continue
+            jid = str(e.get("job_id", ""))
+            blocked = _dispatch_blocked(status, jid, "render",
+                                         e.get("ts"))
+            if blocked:
+                print(f"export {jid} dispatch suppressed: "
+                      f"{blocked}", flush=True)
+                sent_keys.add(_ticket_key(e))
+                continue
+            code = gh_dispatch(
+                "process.yml",
+                {"job_id": jid,
+                 "chat_id": str(e.get("chat_id") or ""),
+                 "message_id": "", "src_url": "",
+                 "mode": "render",
+                 "ticket_ts": str(e.get("ts") or "")})
+            if code in (200, 204):
+                sent_keys.add(_ticket_key(e))
+            else:
+                print(f"export {jid} dispatch HTTP {code}; "
+                      "ticket left unsent for next pass",
+                      flush=True)
+        if sent_keys:
+            print("exports page write-back:",
+                  _write_back_merged(EXPORTS_PATH,
+                                     "Subtitle-Exports-12-01",
+                                     sent_keys), flush=True)
     except Exception as e:
         print("exports poll skipped:", e, flush=True)
-
 
 def main():
     processed = 0
@@ -340,15 +452,28 @@ def main():
             if not m or chat is None:
                 continue
             url = m.group(0).rstrip(").,]>\"'")
+            # Deterministic job id from the update: if this update
+            # is redelivered (offset save lost), it maps to the
+            # SAME job and the status/claim guard suppresses the
+            # duplicate instead of spawning a second draft.
+            job_id = f"tg{upd['update_id']}"
+            status = _load_status()
+            existing = (status or {}).get(job_id) if status else None
+            if existing and existing.get("stage") not in (
+                    "failed", "verify_failed"):
+                print(f"update {upd['update_id']} already job "
+                      f"{job_id} stage={existing.get('stage')}; "
+                      "duplicate suppressed", flush=True)
+                continue
             rep = tg("sendMessage", chat_id=chat,
                      text="လက်ခံပြီး ✓ လုပ်နေပါတယ်…",
                      reply_to_message_id=msg.get("message_id"))
             mid = (rep.get("result") or {}).get("message_id", "")
-            job_id = uuid.uuid4().hex[:10]
             gh_dispatch("process.yml",
                         {"src_url": url, "chat_id": str(chat),
                          "message_id": str(mid), "job_id": job_id,
-                         "mode": "draft"})
+                         "mode": "draft",
+                         "ticket_ts": str(upd["update_id"])})
             processed += 1
         OFF_FILE.write_text(str(offset))
         poll_jobs()

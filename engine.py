@@ -59,6 +59,17 @@ MODE = (os.environ.get("MODE") or "draft").strip().lower()
 TELEGRAPH_TOKEN = os.environ.get("TELEGRAPH_TOKEN", "")
 STATUS_PATH = os.environ.get("STATUS_PATH", "")
 EXPORTS_PATH = os.environ.get("EXPORTS_PATH", "")
+# Duplicate-run guard (2026-12-23): every run has an identity; the
+# status entry records which run owns (job, stage) and a heartbeat.
+# Only the owning run may write status / replace assets / deliver.
+# TICKET_TS identifies the exact app ticket (jobs/exports entry ts)
+# this run was dispatched for, so a duplicate dispatch of the SAME
+# ticket is recognised even after the first run finished, while a
+# genuine re-export (new ticket ts) always proceeds.
+RUN_ID = (os.environ.get("GITHUB_RUN_ID", "") + "-"
+          + os.environ.get("GITHUB_RUN_ATTEMPT", "1")).strip("-") \
+    or uuid.uuid4().hex[:12]
+TICKET_TS = (os.environ.get("TICKET_TS") or "").strip()
 GBASE = "https://generativelanguage.googleapis.com/v1beta"
 CHUNK_S = 240
 PAUSE_SPLIT = 0.8  # was 0.45: split cues into unreadable fragments
@@ -227,7 +238,8 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
   MY: နင့်ကို ငါ့အိမ် ခေါ်သွားမယ်နော် ခွေးလေး
 '''
 
-DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.1, "blur_y": 0.7475,
+DEFAULT_CFG = {"blur_enable": True, "blur_auto": True,
+               "blur_x": 0.1, "blur_y": 0.7475,
                "blur_w": 0.8, "blur_h": 0.05, "blur_strength": 50, "font_size": 3.2,
                "font_colour": "#ffffff", "caption_bg": False,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
@@ -413,6 +425,8 @@ class Progress:
         self.last_t = 0.0
 
     def update(self, pct, stage):
+        if _ownership_lost():
+            return  # duplicate run: never touch status or message
         pct = int(round(pct))
         now = time.time()
         if (pct - self.last_pct < 3 and stage == self.last_stage
@@ -443,6 +457,11 @@ PROG = Progress()
 
 
 def fail(stage_my, err):
+    if _ownership_lost():
+        # A duplicate run dying must not mark the owner's job failed.
+        print(f"FAILED (non-owner, status untouched) at "
+              f"{stage_my}: {err}", flush=True)
+        sys.exit(1)
     try:
         telegraph_upsert_status({"stage": "failed",
                                  "label": f"{stage_my} မှာ ရပ်သွားတယ်"})
@@ -456,10 +475,12 @@ def fail(stage_my, err):
 
 
 # ------------------------------------------------------------ telegraph
-def _telegraph_read(path):
-    """Return the JSON array stored in a Telegraph page's <pre> node
-    (the shared-store shape used by the settings/status/exports
-    pages). Returns [] on any failure."""
+def _telegraph_read_strict(path):
+    """JSON array stored in a Telegraph page, or None on ANY
+    failure. Callers that WRITE BACK must use this: the old
+    []-on-failure read turned one transient getPage error into a
+    whole-page wipe (status/exports of every job) on the next
+    upsert — a prime suspect in the 2026-12-23 clobbers."""
     try:
         r = requests.get(f"https://api.telegra.ph/getPage/{path}",
                          params={"return_content": "true"},
@@ -479,10 +500,17 @@ def _telegraph_read(path):
 
         walk(d["result"].get("content"))
         arr = json.loads(html.unescape(text).strip())
-        return arr if isinstance(arr, list) else []
+        return arr if isinstance(arr, list) else None
     except Exception as e:
         print("telegraph read failed:", e, flush=True)
-        return []
+        return None
+
+
+def _telegraph_read(path):
+    """Legacy read: [] on failure. Read-only callers only — never
+    feed this into a write-back (see _telegraph_read_strict)."""
+    arr = _telegraph_read_strict(path)
+    return arr if arr is not None else []
 
 
 def _telegraph_write(path, title, arr):
@@ -656,52 +684,325 @@ def publish_job_telegraph(job_path, previews=None, preview_chunk_s=300):
             m = re.search(r"\{.*\}", html.unescape(t), re.S)
             if m:
                 idx = json.loads(m.group(0))
-        idx[JOB_ID] = {"pages": pages,
-                       "duration": job.get("duration"),
-                       "title": job.get("title"),
-                       "previews": previews or [],
-                       "preview_chunk_s": preview_chunk_s}
-        content = json.dumps(
-            [{"tag": "pre",
-              "children": [json.dumps(idx, ensure_ascii=False)]}],
-            ensure_ascii=False)
-        r2 = requests.post(
-            "https://api.telegra.ph/editPage",
-            data={"access_token": TELEGRAPH_TOKEN,
-                  "path": JOBFIX_INDEX_PATH,
-                  "title": "Subtitle-JobFix-Index",
-                  "content": content},
-            headers={"User-Agent": UA}, timeout=30)
+        entry = {"pages": pages,
+                 "duration": job.get("duration"),
+                 "title": job.get("title"),
+                 "previews": previews or [],
+                 "hardsub": job.get("hardsub"),
+                 "preview_chunk_s": preview_chunk_s}
+        # Read-merge-retry: a concurrent publish for another job
+        # rewrites this whole index page; if our entry was
+        # clobbered, re-merge onto the LATEST index (preserving
+        # the other job) instead of overwriting it back.
+        ok = False
+        for attempt in range(3):
+            idx[JOB_ID] = entry
+            content = json.dumps(
+                [{"tag": "pre",
+                  "children": [json.dumps(idx, ensure_ascii=False)]}],
+                ensure_ascii=False)
+            r2 = requests.post(
+                "https://api.telegra.ph/editPage",
+                data={"access_token": TELEGRAPH_TOKEN,
+                      "path": JOBFIX_INDEX_PATH,
+                      "title": "Subtitle-JobFix-Index",
+                      "content": content},
+                headers={"User-Agent": UA}, timeout=30)
+            ok = bool(r2.json().get("ok"))
+            if not ok:
+                break
+            latest = _telegraph_read_json(JOBFIX_INDEX_PATH)
+            if isinstance(latest, dict) and \
+                    (latest.get(JOB_ID) or {}).get("pages") == pages:
+                break
+            print("jobfix index clobbered, re-merging "
+                  f"(attempt {attempt + 1})", flush=True)
+            idx = latest if isinstance(latest, dict) else {}
+            time.sleep(1 + attempt)
         print("jobfix published:", len(pages), "pages,",
-              len(segs), "segs | index ok:",
-              r2.json().get("ok"), flush=True)
+              len(segs), "segs | index ok:", ok, flush=True)
     except Exception as e:
         print("jobfix publish failed:", e, flush=True)
 
 
-def telegraph_upsert_status(fields):
-    """Merge `fields` into this job's object on the STATUS page
-    (create the object if absent). Silent no-op when the Telegraph
-    env vars are missing."""
-    if not (TELEGRAPH_TOKEN and STATUS_PATH):
-        return
+# ------------------------------------------------- duplicate-run guard
+# Telegraph has no compare-and-swap, so ownership is a claim +
+# heartbeat on the status entry, verified after writing, with the
+# workflow concurrency group (process.yml: one run per job+mode)
+# as the primary lock. Claim fields on the status entry:
+#   owner_run / owner_stage / owner_at / heartbeat_at
+#   ticket_ts (ticket being worked) / done_ticket_ts /
+#   draft_ticket_ts (ticket that reached the terminal stage)
+CLAIM_STALE_S = 300      # heartbeat older than this = owner dead
+HEARTBEAT_S = 60
+_CLAIMED = False
+_OWNERSHIP_LOST = False
+_STAGE_RANK = {"queued": 0, "working": 1, "draft": 2,
+               "rendering": 3, "delivering": 4,
+               "verify_failed": 5, "failed": 5, "done": 6}
+
+
+def _status_entry(arr, job_id=None):
+    return next((e for e in arr or []
+                 if isinstance(e, dict)
+                 and str(e.get("id")) == str(job_id or JOB_ID)), None)
+
+
+def _heartbeat_fresh(entry, now=None):
     try:
-        arr = _telegraph_read(STATUS_PATH)
-        for i, e in enumerate(arr):
-            if isinstance(e, dict) and str(e.get("id")) == str(JOB_ID):
-                merged = dict(e)
-                merged.update(fields)
-                arr[i] = merged
-                break
+        return (now or time.time()) - float(
+            entry.get("heartbeat_at") or 0) < CLAIM_STALE_S
+    except Exception:
+        return False
+
+
+def _claim_decision(entry, mode, run_id, ticket_ts, now=None):
+    """Pure claim logic. Returns (decision, reason):
+    proceed | duplicate (same ticket already terminal) |
+    busy (another live run owns this job+stage)."""
+    if not entry:
+        return "proceed", "no status entry yet"
+    ts = str(ticket_ts or "")
+    if ts:
+        if mode == "render" and entry.get("stage") == "done" \
+                and str(entry.get("done_ticket_ts") or "") == ts:
+            return "duplicate", "this export ticket already done"
+        if mode == "draft" and entry.get("stage") in ("draft", "done") \
+                and str(entry.get("draft_ticket_ts") or "") == ts:
+            return "duplicate", "this draft ticket already done"
+    if (entry.get("owner_run") and entry.get("owner_run") != run_id
+            and entry.get("owner_stage") == mode
+            and _heartbeat_fresh(entry, now)):
+        owner_ts = str(entry.get("ticket_ts") or "")
+        if ts and owner_ts and owner_ts != ts:
+            # A genuinely newer ticket (re-export while the old
+            # render was running/queued): take over the claim.
+            # The workflow concurrency group normally serialises
+            # us after the old run; if it is somehow still alive,
+            # its heartbeat sees the new owner and it stops
+            # writing status / touching assets.
+            return "proceed", "newer ticket supersedes live owner"
+        return "busy", (f"owned by run {entry.get('owner_run')} "
+                        f"stage {mode}")
+    return "proceed", "unclaimed or stale owner"
+
+
+def _merge_status(arr, job_id, fields):
+    """Pure merge of fields into job_id's entry; other entries are
+    carried through untouched. Returns a NEW list."""
+    out, done = [], False
+    for e in arr or []:
+        if isinstance(e, dict) and str(e.get("id")) == str(job_id) \
+                and not done:
+            merged = dict(e)
+            merged.update(fields)
+            out.append(merged)
+            done = True
         else:
-            entry = {"id": JOB_ID}
-            entry.update(fields)
-            arr.append(entry)
-        _telegraph_write(STATUS_PATH, "Subtitle Status", arr)
-        print("telegraph status upserted:", fields.get("stage"),
-              flush=True)
-    except Exception as e:
-        print("telegraph status upsert skipped:", e, flush=True)
+            out.append(e)
+    if not done:
+        entry = {"id": job_id}
+        entry.update(fields)
+        out.append(entry)
+    return out
+
+
+def _ownership_lost():
+    return _OWNERSHIP_LOST
+
+
+def _heartbeat_loop():
+    global _OWNERSHIP_LOST
+    while True:
+        time.sleep(HEARTBEAT_S)
+        if not (TELEGRAPH_TOKEN and STATUS_PATH):
+            return
+        try:
+            arr = _telegraph_read_strict(STATUS_PATH)
+            if arr is None:
+                continue
+            entry = _status_entry(arr)
+            if entry and entry.get("owner_run") not in (None, RUN_ID):
+                print("ownership lost to run",
+                      entry.get("owner_run"), flush=True)
+                _OWNERSHIP_LOST = True
+                return
+            try:
+                age = time.time() - float(
+                    (entry or {}).get("heartbeat_at") or 0)
+            except Exception:
+                age = 9999
+            if age < 120:
+                continue  # Progress writes are keeping us fresh
+            _telegraph_write(STATUS_PATH, "Subtitle Status",
+                             _merge_status(arr, JOB_ID,
+                                           {"heartbeat_at":
+                                            time.time()}))
+        except Exception as e:
+            print("heartbeat skipped:", e, flush=True)
+
+
+def claim_job_stage(mode=None):
+    """Claim (JOB_ID, MODE) for this run before doing any work.
+    Returns True to proceed, False when this run is a duplicate /
+    another live run owns the stage — caller must exit 0 without
+    touching status, assets or the chat. Without Telegraph env
+    (local/manual) there is nothing to claim against: proceed."""
+    global _CLAIMED, _OWNERSHIP_LOST
+    mode = mode or MODE
+    if not (TELEGRAPH_TOKEN and STATUS_PATH):
+        print("claim skipped: no Telegraph status store", flush=True)
+        _CLAIMED = True
+        return True
+    for attempt in range(3):
+        arr = _telegraph_read_strict(STATUS_PATH)
+        if arr is None:
+            time.sleep(5)
+            continue
+        entry = _status_entry(arr)
+        decision, reason = _claim_decision(
+            entry, mode, RUN_ID, TICKET_TS)
+        if decision != "proceed" and os.environ.get("FORCE_RUN"):
+            print(f"claim forced past {decision} ({reason}): "
+                  "FORCE_RUN manual recovery", flush=True)
+            decision = "proceed"
+        if decision != "proceed":
+            print(f"DUPLICATE RUN suppressed ({decision}): {reason} "
+                  f"job={JOB_ID} mode={mode} run={RUN_ID}",
+                  flush=True)
+            _OWNERSHIP_LOST = True
+            return False
+        now = time.time()
+        fields = {"owner_run": RUN_ID, "owner_stage": mode,
+                  "owner_at": now, "heartbeat_at": now}
+        if TICKET_TS:
+            fields["ticket_ts"] = TICKET_TS
+        try:
+            _telegraph_write(STATUS_PATH, "Subtitle Status",
+                             _merge_status(arr, JOB_ID, fields))
+        except Exception as e:
+            print("claim write failed:", e, flush=True)
+            time.sleep(5)
+            continue
+        # Verify we actually won: a concurrent claim written after
+        # ours shows a different owner_run on re-read.
+        time.sleep(2 + random.random() * 3)
+        arr2 = _telegraph_read_strict(STATUS_PATH)
+        entry2 = _status_entry(arr2) if arr2 is not None else None
+        if entry2 and entry2.get("owner_run") not in (None, RUN_ID) \
+                and entry2.get("owner_stage") == mode \
+                and _heartbeat_fresh(entry2):
+            print("DUPLICATE RUN suppressed (lost claim race to "
+                  f"{entry2.get('owner_run')}) job={JOB_ID} "
+                  f"mode={mode}", flush=True)
+            _OWNERSHIP_LOST = True
+            return False
+        _CLAIMED = True
+        threading.Thread(target=_heartbeat_loop, daemon=True).start()
+        print(f"claimed job={JOB_ID} mode={mode} run={RUN_ID} "
+              f"ticket_ts={TICKET_TS or '-'}", flush=True)
+        return True
+    # Status store unreadable after retries: the workflow
+    # concurrency group is still the primary lock, and killing the
+    # job would lose work the watcher already marked sent.
+    print("claim: status store unreadable, proceeding under "
+          "workflow concurrency lock only", flush=True)
+    _CLAIMED = True
+    return True
+
+
+def _status_write_allowed(entry, fields):
+    """Only the owning run writes status. A live owner of the same
+    stage blocks us; a draft-stage write never regresses a job
+    that already reached rendering/done under another run.
+    Stage-less merges (preview flag, heartbeat) are allowed so
+    preview5 can record delivery without owning the render."""
+    if not entry or not entry.get("owner_run"):
+        return True
+    if entry.get("owner_run") == RUN_ID:
+        return True
+    if not _heartbeat_fresh(entry):
+        return True
+    if entry.get("owner_stage") == MODE and "stage" in fields:
+        return False
+    new_rank = _STAGE_RANK.get(str(fields.get("stage") or ""), -1)
+    cur_rank = _STAGE_RANK.get(str(entry.get("stage") or ""), -1)
+    if new_rank >= 0 and new_rank < cur_rank:
+        return False
+    return True
+
+
+def telegraph_upsert_status(fields):
+    """Merge `fields` into this job's status entry, owner-guarded
+    with read-merge-retry: re-read the LATEST page, merge only our
+    fields, write, then verify our write landed; if a concurrent
+    writer (another job's run, the app) clobbered it, re-merge
+    onto their version so their entries survive. Never writes
+    from a failed read."""
+    if not (TELEGRAPH_TOKEN and STATUS_PATH):
+        return False
+    if _ownership_lost() and "stage" in fields:
+        print("status write suppressed (non-owner):",
+              fields.get("stage"), flush=True)
+        return False
+    if _CLAIMED and not _ownership_lost():
+        # Every owner status write doubles as the heartbeat, so
+        # the heartbeat thread rarely needs its own page write.
+        fields = {**fields, "heartbeat_at": time.time()}
+    for attempt in range(5):
+        try:
+            arr = _telegraph_read_strict(STATUS_PATH)
+            if arr is None:
+                time.sleep(2 + attempt * 3)
+                continue
+            entry = _status_entry(arr)
+            if not _status_write_allowed(entry, fields):
+                print("status write suppressed (owned by",
+                      (entry or {}).get("owner_run"), "):",
+                      fields.get("stage"), flush=True)
+                return False
+            _telegraph_write(STATUS_PATH, "Subtitle Status",
+                             _merge_status(arr, JOB_ID, fields))
+            # Verify on re-read: our fields landed AND no other
+            # job's entry was clobbered by our whole-page write
+            # (a concurrent run's update between our read and
+            # write). heartbeat_at churn is ignored. On clobber,
+            # loop re-merges our fields onto the latest page.
+            arr2 = _telegraph_read_strict(STATUS_PATH)
+            entry2 = _status_entry(arr2) if arr2 is not None else None
+            others_ok = True
+            if arr2 is not None:
+                latest = {str(e.get("id")): e for e in arr2
+                          if isinstance(e, dict)}
+                for e in arr:
+                    if not isinstance(e, dict) or \
+                            str(e.get("id")) == str(JOB_ID):
+                        continue
+                    cur = latest.get(str(e.get("id")))
+                    strip = lambda d: {k: v for k, v in d.items()
+                                       if k != "heartbeat_at"}
+                    if cur is None or strip(cur) != strip(e):
+                        # Only a clobber if the other entry moved
+                        # BACKWARD vs our snapshot is unknowable;
+                        # any difference means a concurrent writer
+                        # raced us — re-merge to be safe.
+                        others_ok = False
+                        break
+            if entry2 is not None and others_ok and all(
+                    entry2.get(k) == v for k, v in fields.items()
+                    if k != "heartbeat_at"):
+                print("telegraph status upserted:",
+                      fields.get("stage"), flush=True)
+                return True
+            print("status write clobbered, re-merging "
+                  f"(attempt {attempt + 1})", flush=True)
+            time.sleep(1 + attempt * 2 + random.random())
+        except Exception as e:
+            print("telegraph status upsert retry:", e, flush=True)
+            time.sleep(2 + attempt * 3)
+    print("telegraph status upsert FAILED after retries:",
+          fields.get("stage"), flush=True)
+    return False
 
 
 # ------------------------------------------------------------- download
@@ -2427,6 +2728,131 @@ def ocr_intervals(video, duration):
             if iv["end"] - iv["start"] >= 0.35 and len(iv["words"]) >= 2]
 
 
+def detect_hardsub(video, duration, samples=48):
+    """Per-film English hardsub verdict from source frames.
+
+    RapidOCR (det+rec) on the lower half of `samples` evenly spaced
+    frames; plausible English boxes cluster by y-centre. A caption
+    occupies three y positions (top line / centred single / bottom
+    line), each in only ~10-20% of frames, so the verdict aggregates:
+    ON needs >=6 frames with a box, >=5 distinct texts, and >=1
+    recurring line cluster (>=3 frames, >=3 distinct texts - kills
+    watermarks/signs/scene text). Band spans all support clusters
+    (p5 top / p95 bottom + 0.014 pad), so two-line captions are
+    covered instead of peeking past a fixed band.
+    Offline-proven 2026-12-23 on 5 known films (2 no-hardsub -> OFF
+    with 0 boxes in 36 frames; 3 hardsub -> ON, band covering the
+    measured text extent incl. two-line bottom at y~0.83).
+    Returns dict(blur_enable, blur_y, blur_h, sub_y, box_frames,
+    distinct_texts, n_frames) or None on any failure (fail-open:
+    caller keeps existing cfg)."""
+    try:
+        import numpy as np
+        from PIL import Image
+        from rapidocr_onnxruntime import RapidOCR
+        eng = RapidOCR()
+        fdir = WORK / "hardsubframes"
+        fdir.mkdir(exist_ok=True)
+        boxes = []          # (frame_idx, text, y0, y1, yc)
+        n_frames = 0
+        for i in range(samples):
+            t = duration * (0.01 + 0.98 * i / max(1, samples - 1))
+            fp = fdir / f"h{i:02d}.jpg"
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(t),
+                 "-i", str(video), "-frames:v", "1",
+                 "-vf", "scale=720:-2", "-q:v", "3", str(fp)],
+                capture_output=True, timeout=120)
+            if r.returncode != 0 or not fp.exists():
+                continue
+            img = Image.open(fp).convert("RGB")
+            w, h = img.size
+            crop = np.asarray(img.crop((0, h // 2, w, h)))
+            n_frames += 1
+            res, _ = eng(crop)
+            if not res:
+                continue
+            ch = crop.shape[0]
+            for box, txt, conf in res:
+                txt = txt.strip()
+                if conf < 0.60 or len(txt) < 3:
+                    continue
+                words = re.findall(r"[A-Za-z]{2,}", txt)
+                alpha = sum(c.isalpha() for c in txt)
+                if len(words) < 2 or alpha / max(
+                        1, len(txt.replace(" ", ""))) < 0.6:
+                    continue
+                xs = [p[0] / w for p in box]
+                ys = [0.5 + (p[1] / ch) * 0.5 for p in box]
+                if not (0.014 <= max(ys) - min(ys) <= 0.085) \
+                        or max(xs) - min(xs) < 0.08:
+                    continue
+                boxes.append((i, txt, min(ys), max(ys),
+                              (min(ys) + max(ys)) / 2))
+        if not n_frames:
+            return None
+        clusters = []
+        for b in sorted(boxes, key=lambda x: x[4]):
+            for c in clusters:
+                if abs(b[4] - c[0]) <= 0.022:
+                    c[1].append(b)
+                    c[0] = float(np.mean([x[4] for x in c[1]]))
+                    break
+            else:
+                clusters.append([b[4], [b]])
+        def _distinct(items):
+            return len({" ".join(re.findall(r"[a-z]+", x[1].lower()))
+                        for x in items})
+        support = [c[1] for c in clusters
+                   if len({x[0] for x in c[1]}) >= 3
+                   and _distinct(c[1]) >= 3]
+        box_frames = len({x[0] for x in boxes})
+        distinct = _distinct(boxes)
+        out = {"blur_enable": False, "blur_y": None, "blur_h": None,
+               "sub_y": None, "box_frames": box_frames,
+               "distinct_texts": distinct, "n_frames": n_frames}
+        if support and box_frames >= 6 and distinct >= 5:
+            items = [x for c in support for x in c]
+            y_top = max(0.0, float(np.percentile(
+                [x[2] for x in items], 5)) - 0.014)
+            y_bot = min(1.0, float(np.percentile(
+                [x[3] for x in items], 95)) + 0.014)
+            out.update({"blur_enable": True,
+                        "blur_y": round(y_top, 4),
+                        "blur_h": round(y_bot - y_top, 4),
+                        "sub_y": round((y_top + y_bot) / 2, 4)})
+        print(f"hardsub: blur={'ON' if out['blur_enable'] else 'OFF'} "
+              f"band={out['blur_y']}.."
+              f"{None if out['blur_y'] is None else round(out['blur_y'] + out['blur_h'], 4)} "
+              f"box_frames={box_frames}/{n_frames} "
+              f"distinct={distinct}", flush=True)
+        return out
+    except Exception as e:
+        print("hardsub detection skipped:", e, flush=True)
+        return None
+
+
+def apply_hardsub(cfg, hardsub):
+    """Override cfg blur_* from a detect_hardsub verdict. OFF leaves
+    geometry untouched (editor can still re-enable manually) but
+    clears sub_y: no hardsub band to centre on, and a stale sub_y
+    from another film/global settings would misplace the Burmese
+    line instead of the 0.90 default. Web applyHardsub mirrors."""
+    if not hardsub:
+        return cfg
+    cfg["blur_enable"] = bool(hardsub.get("blur_enable"))
+    if not hardsub.get("blur_enable"):
+        cfg.pop("sub_y", None)
+    if hardsub.get("blur_enable") and hardsub.get("blur_y") is not None:
+        cfg["blur_x"] = 0.03
+        cfg["blur_w"] = 0.94
+        cfg["blur_y"] = hardsub["blur_y"]
+        cfg["blur_h"] = hardsub["blur_h"]
+        if hardsub.get("sub_y") is not None:
+            cfg["sub_y"] = hardsub["sub_y"]
+    return cfg
+
+
 _STOP = {"and", "the", "a", "an", "of", "to", "is", "it", "on", "in",
          "my", "me", "he", "she"}
 
@@ -3221,6 +3647,12 @@ def gh_release(title):
 
 
 def upload_asset(release, path, ctype):
+    if _ownership_lost():
+        # Duplicate run must never delete/replace release assets:
+        # on 2026-12-23 a duplicate render deleted output.mp4
+        # after the owning run had already delivered it.
+        raise RuntimeError(
+            f"non-owner run refused asset upload {path}")
     hdr = {"Authorization": f"Bearer {GH_TOKEN}", "User-Agent": UA,
            "Content-Type": ctype}
     # delete same-name asset first (re-draft 422 duplicate)
@@ -3309,6 +3741,9 @@ def list_assets(release):
 
 
 def delete_asset(asset_id):
+    if _ownership_lost():
+        raise RuntimeError(
+            f"non-owner run refused asset delete {asset_id}")
     r = requests.delete(
         f"https://api.github.com/repos/{GH_REPO}/releases/assets/"
         f"{asset_id}", headers=_gh_hdr(), timeout=60)
@@ -4250,6 +4685,203 @@ def _vad_snap_gate(segs, speech, weak=None, window=0.3, offset=0.19):
     return kept, snapped, dropped
 
 
+# ------------------------------------------------- completeness gate
+# Two-stage, offline-proven 2026-12-23 (gate-test/REPORT.md):
+# stage 1 = VAD speech not covered by any cue (pad +-0.3s,
+# merge gaps <0.4s, flag >0.8s); stage 2 = re-listen ONLY the
+# flagged clip (flag +-1.0s) with faster-whisper base.en and
+# confirm missing dialogue only when >=2 novel words (>=2
+# unique, filler dropped) overlap the flag after subtracting
+# the en words of cues within +-4s (timing-edge duplicates).
+# Music/moaning/edge flags pass; real words block.
+# Measured: dragon draft 12/12 known missing caught, film2
+# 69/73; repaired films: every confirmed flag was real
+# residual dialogue, 0 music/moaning false-blocks.
+# Fail-open on any gate error (like the other gates);
+# SKIP_COMPLETENESS_GATE=1 disables. Model override:
+# COMPLETENESS_ASR_MODEL (default base.en, as tested;
+# faster-whisper is already in engine/requirements.txt).
+_COMPLETENESS_FILLER = {"uh", "um", "umm", "uhh", "ah", "oh",
+                        "mm", "mmm", "hmm", "hm", "eh", "ooh",
+                        "aah", "ha", "haha", "yeah", "yep"}
+
+
+def _gate_norm_word(w):
+    return re.sub(r"[^a-z']", "", (w or "").lower()).strip("'")
+
+
+def _uncovered_speech(speech, segs, pad=0.3, minlen=0.8,
+                      merge=0.4):
+    iv = sorted((c["start"] - pad, c["end"] + pad) for c in segs)
+    out = []
+    for s, e in speech:
+        parts = [(s, e)]
+        for cs, ce in iv:
+            if ce < s or cs > e:
+                continue
+            np_ = []
+            for a, b in parts:
+                if ce <= a or cs >= b:
+                    np_.append((a, b))
+                    continue
+                if cs > a:
+                    np_.append((a, cs))
+                if ce < b:
+                    np_.append((ce, b))
+            parts = np_
+        out += parts
+    out.sort()
+    m = []
+    for s, e in out:
+        if m and s - m[-1][1] < merge:
+            m[-1] = (m[-1][0], max(m[-1][1], e))
+        else:
+            m.append((s, e))
+    return [(round(s, 2), round(e, 2)) for s, e in m
+            if e - s > minlen]
+
+
+def _completeness_gate(video, segs, speech):
+    """Return confirmed-missing list [{start,end,novel,text}];
+    [] = pass (incl. gate unavailable / disabled)."""
+    if os.environ.get("SKIP_COMPLETENESS_GATE") or not speech:
+        return []
+    try:
+        flags = _uncovered_speech(speech, segs)
+        print(f"completeness gate: {len(flags)} uncovered "
+              f"speech flags >0.8s", flush=True)
+        if not flags:
+            return []
+        import wave as _wave
+        import numpy as np
+        from collections import Counter
+        from faster_whisper import WhisperModel
+        wav = WORK / "vad_16k.wav"
+        if not wav.exists():
+            wav = WORK / "gate_16k.wav"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-i", str(video),
+                 "-vn", "-ac", "1", "-ar", "16000",
+                 "-c:a", "pcm_s16le", str(wav)],
+                check=True, timeout=900)
+        with _wave.open(str(wav)) as w:
+            audio = np.frombuffer(
+                w.readframes(w.getnframes()), dtype=np.int16)
+        model = WhisperModel(
+            os.environ.get("COMPLETENESS_ASR_MODEL", "base.en"),
+            device="cpu", compute_type="int8",
+            cpu_threads=max(1, min(4, os.cpu_count() or 1)))
+        confirmed = []
+        for s, e in flags:
+            s0 = max(0.0, s - 1.0)
+            clip = audio[int(s0 * 16000):
+                         int((e + 1.0) * 16000)
+                         ].astype(np.float32) / 32768
+            if len(clip) < 1600:
+                continue
+            asr_segs, _info = model.transcribe(
+                clip, word_timestamps=True, vad_filter=True,
+                beam_size=1, best_of=1, temperature=0,
+                condition_on_previous_text=False)
+            core, texts = [], []
+            for x in asr_segs:
+                texts.append(x.text.strip())
+                for y in (x.words or []):
+                    t = _gate_norm_word(y.word)
+                    ws, we = y.start + s0, y.end + s0
+                    if t and min(we, e) - max(ws, s) > 0:
+                        core.append(t)
+            near = Counter()
+            for c in segs:
+                if c["end"] >= s - 4.0 and c["start"] <= e + 4.0:
+                    for t in (c.get("en") or "").split():
+                        t = _gate_norm_word(t)
+                        if t:
+                            near[t] += 1
+            novel = []
+            for t in core:
+                if near[t] > 0:
+                    near[t] -= 1
+                elif t not in _COMPLETENESS_FILLER:
+                    novel.append(t)
+            if len(novel) >= 2 and len(set(novel)) >= 2:
+                confirmed.append({
+                    "start": s, "end": e, "novel": novel,
+                    "text": " ".join(texts).strip()})
+                print(f"completeness gate CONFIRMED "
+                      f"[{s:.1f}-{e:.1f}s] novel={novel} "
+                      f"asr={confirmed[-1]['text']!r}",
+                      flush=True)
+        print(f"completeness gate: {len(confirmed)}/"
+              f"{len(flags)} flags confirmed missing dialogue",
+              flush=True)
+        return confirmed
+    except Exception as e:
+        print("completeness gate skipped (fail-open):", e,
+              flush=True)
+        return []
+
+
+# ------------------------------------------------- timing v3 (opt-in)
+# timing_v3.retime_v3() is wired ONLY behind TIMING_V3=1, default
+# OFF. Its +0.18s offset was measured against faster-whisper
+# base.en first-word bias (phone-approved 60s sample, job
+# 08884cb71b); the production path here anchors on Groq ASR words
+# after Scicom alignment + VAD snap (+0.19), whose bias is
+# UNMEASURED. Enabling TIMING_V3 without first measuring the
+# Groq/Scicom first-word bias on a real film (and setting
+# TIMING_V3_OFFSET to that measurement) can shift every cue by
+# the bias difference. Do not set TIMING_V3 in workflow env
+# until that measurement exists. Lazy import + fail-open: a
+# missing timing_v3.py (older deploy bundle) keeps current
+# timing instead of killing the draft.
+def _maybe_timing_v3(segs, data, video):
+    if os.environ.get("TIMING_V3") != "1":
+        return segs
+    words = (data or {}).get("words") or []
+    if not words or not segs:
+        print("timing_v3: no ASR words (resumed draft?) — "
+              "keeping current timing", flush=True)
+        return segs
+    try:
+        offset = float(os.environ.get("TIMING_V3_OFFSET", "0.18"))
+    except ValueError:
+        print("timing_v3: bad TIMING_V3_OFFSET — keeping "
+              "current timing", flush=True)
+        return segs
+    try:
+        from timing_v3 import load_wav_16k_mono, retime_v3
+        wav = WORK / "vad_16k.wav"
+        if not wav.exists():
+            wav = WORK / "timing_16k.wav"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-i", str(video),
+                 "-vn", "-ac", "1", "-ar", "16000",
+                 "-c:a", "pcm_s16le", str(wav)],
+                check=True, timeout=900)
+        audio = load_wav_16k_mono(str(wav))
+        print(f"timing_v3 ENABLED offset={offset} "
+              f"({'TIMING_V3_OFFSET' if 'TIMING_V3_OFFSET' in os.environ else 'UNMEASURED base.en default — Groq/Scicom bias not measured'})",
+              flush=True)
+        new, rows = retime_v3(segs, words, audio, offset=offset)
+        new = _cap_overlaps([s for s in new
+                             if s["end"] > s["start"] + 0.05])
+        if len(new) != len(segs):
+            print(f"timing_v3: cue count changed "
+                  f"{len(segs)}->{len(new)} — keeping current "
+                  f"timing", flush=True)
+            return segs
+        gates = sum(1 for r in rows if r.get("gate"))
+        severe = sum(1 for r in rows if r.get("severe_gate"))
+        print(f"timing_v3: {len(new)} cues retimed, "
+              f"{gates} sanity-gate, {severe} severe-gate "
+              f"(witness check needed)", flush=True)
+        return new
+    except Exception as e:
+        print("timing_v3 skipped (fail-open):", e, flush=True)
+        return segs
+
+
 def _clean_segs(segs, fix_timing=False):
     """Final cue hygiene: sort by start, drop exact duplicates,
     cap overlaps/duration, drop cues squeezed to nothing.
@@ -4688,6 +5320,8 @@ def main_draft():
     if not SRC_URL or not CHAT_ID:
         print("SRC_URL and CHAT_ID are required", flush=True)
         sys.exit(2)
+    if not claim_job_stage("draft"):
+        return  # duplicate dispatch: owner run handles this job
     cfg = load_settings()
     telegraph_upsert_status({"stage": "working", "pct": 2,
                              "label": "ဒေါင်းလုပ် နေတယ်",
@@ -4731,6 +5365,12 @@ def main_draft():
     duration = min(duration, full_dur)
     if ckpt is not None and ckpt.get("duration"):
         duration = min(float(ckpt["duration"]), full_dur)
+    # Per-film hardsub verdict (blur ON/OFF + band) from source
+    # frames; stored in job.json/JobFix index so the editor inits
+    # blur from it. cfg override unless settings set blur_auto false.
+    hardsub = detect_hardsub(video, full_dur)
+    if cfg.get("blur_auto") is not False:
+        cfg = apply_hardsub(cfg, hardsub)
     # Preview encode is CPU work; ASR/translation/alignment are
     # network/remote work. Run previews in a background thread from
     # here so they overlap those stages instead of adding their own
@@ -4945,16 +5585,44 @@ def main_draft():
                 if dropped:
                     print(f"silence gate: dropped {dropped} cues "
                           f"in silence", flush=True)
+        # Timing v3 retime: opt-in only (TIMING_V3=1, default
+        # off — see _maybe_timing_v3). Runs after align/VAD
+        # drop so hallucinated cues stay dropped; text and cue
+        # count are preserved or it keeps current timing.
+        if video and pathlib.Path(video).exists():
+            segs = _maybe_timing_v3(segs, data, video)
         # Checkpoint final segs BEFORE preview/upload: a late
         # failure (preview crash) must resume here, not redo
         # ASR+translation+alignment.
         if ckpt_rel is not None:
             _ckpt_upload(ckpt_rel, "aligned-segs.json",
                          {"src_url": SRC_URL, "segs": segs})
+    # Completeness gate (two-stage VAD + clip ASR): block a
+    # draft with confirmed missing dialogue BEFORE it is
+    # published/exported. Checkpoint above is already saved,
+    # so a rerun resumes fast and re-checks. Sample (60s)
+    # drafts skip: cues cover only the first minute by design.
+    if not cfg.get("sample") and video and \
+            pathlib.Path(video).exists():
+        _speech = vad_speech
+        if not _speech:
+            _speech, _weak = _vad_speech_intervals(video)
+        _missing = _completeness_gate(video, segs, _speech)
+        if _missing:
+            _lines = "\n".join(
+                f"{int(m['start'] // 60)}:"
+                f"{int(m['start'] % 60):02d} {m['text'][:80]}"
+                for m in _missing[:15])
+            fail("စာတန်း မပြည့်စုံ",
+                 f"အသံရှိပြီး စာတန်းမရှိတဲ့နေရာ "
+                 f"{len(_missing)} ခု တွေ့တယ် — "
+                 f"ဒီအတိုင်း export လုပ်ရင် စာတန်းကျန်ခဲ့မယ်\n"
+                 + _lines)
     job_path = WORK / "job.json"
     job_path.write_text(json.dumps(
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
          "duration": duration, "sample": bool(cfg.get("sample")),
+         "hardsub": hardsub,
          "segs": segs}, ensure_ascii=False), encoding="utf-8")
     # Draft-ready no longer waits for preview encode/upload: that
     # tail (encode leftovers + hundreds of MB of preview uploads)
@@ -4998,12 +5666,12 @@ def main_draft():
     except Exception as e:
         fail("GitHub သို့ တင်", e)
     PROG.update(98, "တင်ပြီးပြီ")
-    telegraph_upsert_status({"title": title, "stage": "draft",
-                             "pct": 100, "preview": preview_url,
-                             "previews": preview_urls,
-                             "preview_chunk_s": PREVIEW_CHUNK_S,
-                             "duration": duration,
-                             "result": None, "chat_id": CHAT_ID})
+    telegraph_upsert_status(
+        {"title": title, "stage": "draft", "pct": 100,
+         "preview": preview_url, "previews": preview_urls,
+         "preview_chunk_s": PREVIEW_CHUNK_S, "duration": duration,
+         "result": None, "chat_id": CHAT_ID,
+         **({"draft_ticket_ts": TICKET_TS} if TICKET_TS else {})})
     done_text = "Draft ရပြီ ✓ App မှာ ဖွင့်ပြီး ပြင်လို့ရပြီ"
     if PROG.mid:
         tg("editMessageText", chat_id=CHAT_ID, message_id=PROG.mid,
@@ -5253,16 +5921,95 @@ def deliver_video_file(path, cover=None, cover_is_user=False):
 
 
 
+def _preview_already_delivered(flag_key):
+    """True when status already records this exact output's preview
+    as delivered (flag_key = output file size; engine preview and
+    preview5.yml share the flag so neither re-sends)."""
+    if not (TELEGRAPH_TOKEN and STATUS_PATH and flag_key):
+        return False
+    arr = _telegraph_read_strict(STATUS_PATH)
+    entry = _status_entry(arr) if arr is not None else None
+    flag = (entry or {}).get("preview_delivered") or {}
+    return str(flag.get("key") or "") == str(flag_key)
+
+
+def _mark_preview_delivered(flag_key, via, message_id):
+    telegraph_upsert_status({"preview_delivered": {
+        "key": str(flag_key), "via": via,
+        "message_id": message_id, "at": int(time.time())}})
+
+
+def _send_preview_file(clip, thumb, caption, secs):
+    """Send a preview clip to CHAT_ID, retrying the failures seen
+    2026-12-23: cloud sendVideo answered "Logged out" twice right
+    after local-server delivery (bot session still logged out of
+    the cloud API), while the sendDocument (sendfile) route worked.
+    Order: sendVideo with backoff on Logged-out/401/network, then
+    sendDocument with backoff. Returns (ok, via, message_id)."""
+    delays = []
+    for x in os.environ.get("PREVIEW_RETRY_DELAYS",
+                            "20,60,180").split(","):
+        try:
+            delays.append(max(0.0, float(x)))
+        except Exception:
+            pass
+    routes = [("sendVideo", "video"), ("sendDocument", "document")]
+    for method, field in routes:
+        for attempt in range(len(delays) + 1):
+            try:
+                files = {field: (pathlib.Path(clip).name,
+                                 open(clip, "rb"), "video/mp4")}
+                data = {"chat_id": str(CHAT_ID), "caption": caption}
+                if method == "sendVideo":
+                    data.update({"supports_streaming": "true",
+                                 "width": "720", "height": "1280",
+                                 "duration": str(int(secs))})
+                    if thumb and pathlib.Path(thumb).exists():
+                        files["thumbnail"] = (
+                            pathlib.Path(thumb).name,
+                            open(thumb, "rb"), "image/jpeg")
+                r = requests.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+                    data=data, files=files, timeout=600)
+                res = r.json()
+            except Exception as e:
+                res = {"ok": False, "description": f"network: {e}"}
+            if res.get("ok"):
+                mid = (res.get("result") or {}).get("message_id")
+                print(f"preview {method} ok (attempt {attempt + 1})",
+                      flush=True)
+                return True, method, mid
+            desc = str(res.get("description") or res)[:200]
+            print(f"preview {method} attempt {attempt + 1} failed: "
+                  f"{desc}", flush=True)
+            retryable = ("logged out" in desc.lower()
+                         or res.get("error_code") == 401
+                         or desc.startswith("network:")
+                         or res.get("error_code") in (429, 500, 502,
+                                                      503, 504))
+            if not retryable or attempt >= len(delays):
+                break
+            time.sleep(delays[attempt])
+    return False, None, None
+
+
 def send_preview_clip(out, cfg):
     """After export delivery: cut first preview_minutes (0=off) from
-    the finished output, 720x1280 HD + thumbnail, sendVideo to chat.
-    Non-fatal: any failure is logged, export stays done."""
+    the finished output, 720x1280 HD + thumbnail, send to chat with
+    retry + delivered flag. Non-fatal: any failure is logged,
+    export stays done — but a recorded delivered flag means no
+    duplicate preview from a rerun or preview5.yml."""
     try:
         mins = int(cfg.get("preview_minutes", 5) or 0)
     except Exception:
         mins = 5
     if mins <= 0 or not (BOT_TOKEN and CHAT_ID):
         return False
+    flag_key = str(pathlib.Path(out).stat().st_size)
+    if _preview_already_delivered(flag_key):
+        print("preview already delivered for this output, "
+              "skipping", flush=True)
+        return True
     try:
         secs = mins * 60
         clip = WORK / "preview_clip.mp4"
@@ -5288,19 +6035,10 @@ def send_preview_clip(out, cfg):
              "-ss", str(min(10, secs // 2)), "-i", str(clip),
              "-frames:v", "1", "-vf", "scale=180:320",
              "-q:v", "5", str(thumb)], check=True)
-        with open(clip, "rb") as vf, open(thumb, "rb") as tf:
-            r = requests.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
-                data={"chat_id": str(CHAT_ID),
-                      "supports_streaming": "true",
-                      "width": "720", "height": "1280",
-                      "duration": str(secs),
-                      "caption": f"Preview {mins} မိနစ် ✓"},
-                files={"video": (clip.name, vf, "video/mp4"),
-                       "thumbnail": (thumb.name, tf, "image/jpeg")},
-                timeout=600)
-        ok = bool(r.json().get("ok"))
-        print("preview clip sendVideo ok:", ok, flush=True)
+        ok, via, mid = _send_preview_file(
+            clip, thumb, f"Preview {mins} မိနစ် ✓", secs)
+        if ok:
+            _mark_preview_delivered(flag_key, via, mid)
         return ok
     except Exception as e:
         print("preview clip failed (non-fatal):", e, flush=True)
@@ -5312,6 +6050,8 @@ def main_deliver_test():
     if not CHAT_ID:
         print("CHAT_ID required", flush=True)
         sys.exit(2)
+    if not claim_job_stage("deliver_test"):
+        return
     rel = gh_release(JOB_ID)
     asset = next((a for a in list_assets(rel)
                   if a["name"] == "output.mp4"), None)
@@ -5419,20 +6159,114 @@ def build_cut_video(src, kept, out_path):
     return out_path
 
 
+def _run_frame_gate(out, segs, cfg, expected_duration):
+    """Post-export frame-verify gate on the FINAL output file
+    (frame_verify.py): sampled cue midpoints must show the
+    subtitle, gap frames must not, duration must match. Fail
+    closed — any failure/error blocks stage="done" and delivery.
+    Returns the report dict."""
+    try:
+        import frame_verify
+        plan = _render_plan(out, cfg)
+        sampled = [seg for _, seg in frame_verify.sample_cues(
+            segs, duration=expected_duration)]
+        vdir = WORK / "verify_pngs"
+        vdir.mkdir(exist_ok=True)
+        for old in vdir.glob("sub_*.png"):
+            old.unlink()
+        pngs = render_pngs(sampled, vdir, plan["W"],
+                           plan["base_font"], plan["colour"],
+                           bg=plan.get("caption_bg", False))
+        # Pre-gap cue PNGs so every sampled gap frame can prove
+        # the previous subtitle is OFF (sampled cues alone cover
+        # only gaps that happen to follow a sampled cue).
+        gaps = frame_verify.gap_times(segs)
+        gap_pngs = []
+        if gaps:
+            prev_segs = [prev for _, prev, _ in gaps]
+            rendered = render_pngs(prev_segs, vdir / "gaps",
+                                   plan["W"], plan["base_font"],
+                                   plan["colour"],
+                                   bg=plan.get("caption_bg", False))
+            by_start = {round(a, 3): pp for pp, a, b in rendered}
+            gap_pngs = [by_start.get(round(prev["start"], 3))
+                        for prev in prev_segs]
+        report = frame_verify.verify_output_frames(
+            out, segs, cfg=cfg, pngs=pngs, plan=plan,
+            gap_pngs=gap_pngs,
+            expected_duration=expected_duration)
+    except Exception as e:
+        report = {"ok": False, "mode": "mask", "cue_checks": [],
+                  "gap_checks": [],
+                  "failures": [f"frame gate error: {e}"]}
+    print("FRAME GATE:", "PASS" if report["ok"] else "FAIL",
+          report.get("failures"), flush=True)
+    return report
+
+
 def main_render():
     if not (TELEGRAPH_TOKEN and EXPORTS_PATH):
         print("TELEGRAPH_TOKEN and EXPORTS_PATH are required in "
               "render mode", flush=True)
         sys.exit(2)
-    entries = _telegraph_read(EXPORTS_PATH)
-    # Re-export appends a new ticket while old sent tickets remain;
-    # always render the LATEST ticket for this job, never the first.
-    entry = next((e for e in reversed(entries)
-                  if isinstance(e, dict)
-                  and str(e.get("job_id")) == str(JOB_ID)), None)
+    # Ticket read with retry: the exports page is rewritten whole
+    # by the app (publish/prune) and the watcher (sent flags), so a
+    # ticket can vanish transiently — or for good when another
+    # publish prunes it (2026-12-23). Retry the read, then fall
+    # back to the ticket snapshot the claiming render stored on
+    # the status entry. Never write anything from a failed read.
+    entry = None
+    for attempt in range(4):
+        entries = _telegraph_read_strict(EXPORTS_PATH)
+        if entries is not None:
+            # Re-export appends a new ticket while old sent
+            # tickets remain; always render the LATEST ticket for
+            # this job, never the first.
+            entry = next((e for e in reversed(entries)
+                          if isinstance(e, dict)
+                          and str(e.get("job_id")) == str(JOB_ID)),
+                         None)
+            if entry is not None:
+                break
+        print(f"export ticket not readable yet "
+              f"(attempt {attempt + 1}/4)", flush=True)
+        time.sleep(10)
+    if entry is None and STATUS_PATH:
+        arr = _telegraph_read_strict(STATUS_PATH)
+        snap = ((_status_entry(arr) if arr is not None else None)
+                or {}).get("ticket_snapshot")
+        if isinstance(snap, dict) and snap.get("ts"):
+            print("export ticket pruned; using status snapshot "
+                  f"ts={snap.get('ts')}", flush=True)
+            entry = dict(snap)
+            entry["job_id"] = JOB_ID
     if entry is None:
         print(f"no export ticket for job {JOB_ID}", flush=True)
         sys.exit(2)
+    global TICKET_TS
+    if not TICKET_TS and entry.get("ts"):
+        TICKET_TS = str(entry["ts"])
+    if not claim_job_stage("render"):
+        return  # duplicate dispatch: owner run handles this export
+    # Snapshot the ticket onto status so a later prune of the
+    # exports page cannot orphan a queued/rerun render. Cleared
+    # on done; kept on verify_failed for the rerun.
+    snap = {k: entry.get(k) for k in
+            ("ts", "chat_id", "title", "segs_chunks",
+             "segs_n", "cover_page", "cover_time", "segments")
+            if entry.get(k) is not None}
+    if isinstance(entry.get("settings"), dict):
+        # Settings can carry a ~200KB logo_image_b64; the status
+        # page must stay small or every status write fails.
+        snap["settings"] = {
+            k: v for k, v in entry["settings"].items()
+            if k != "logo_image_b64"
+            and len(json.dumps(v, ensure_ascii=False)) < 4000}
+    if entry.get("segs") and len(json.dumps(
+            entry["segs"], ensure_ascii=False)) < 8000:
+        snap["segs"] = entry["segs"]
+    telegraph_upsert_status({"ticket_snapshot": snap,
+                             "ticket_ts": TICKET_TS})
     segs = []
     # Edited cues first: chunk pages hold the editor's exact current
     # cue list. Ticket segs / JobFix are fallbacks only.
@@ -5495,6 +6329,11 @@ def main_render():
                 title = str(jd["title"])
             if jd.get("duration"):
                 duration = float(jd["duration"])
+            _ticket_settings = entry.get("settings") \
+                if isinstance(entry.get("settings"), dict) else {}
+            if (_ticket_settings.get("blur_auto") is True
+                    or "blur_enable" not in _ticket_settings):
+                cfg = apply_hardsub(cfg, jd.get("hardsub"))
             if not segs and jd.get("segs"):
                 # Last resort only: ticket and JobFix both empty.
                 segs = [{"start": float(s.get("start", 0)),
@@ -5565,8 +6404,37 @@ def main_render():
             out = render(video, segs, cfg, duration, render_cb)
         except Exception as e:
             fail("ဗီဒီယို ဖန်တီး (render)", e)
+    # Post-export frame-verify gate on the FINAL file, before
+    # anything is called done or delivered: sampled cue midpoints
+    # must show the subtitle, gap frames must not, duration must
+    # match. A failed gate still uploads (link for inspection /
+    # manual send) but writes stage="verify_failed", never done.
+    PROG.update(93, "Subtitle ပါမပါ စစ်နေတယ်")
+    expected_dur = duration
+    if duration:
+        try:
+            # job.json duration can exceed the real source (hint);
+            # the render caps at source length, so the gate must
+            # expect the capped value, not false-fail on the hint.
+            expected_dur = min(duration, ffprobe(src_url)[2])
+        except Exception:
+            pass
+    verify = _run_frame_gate(out, segs, cfg, expected_dur)
+    verify_summary = {
+        "ok": bool(verify.get("ok")), "mode": verify.get("mode"),
+        "cues_checked": len(verify.get("cue_checks") or []),
+        "gaps_checked": len(verify.get("gap_checks") or []),
+        "failures": (verify.get("failures") or [])[:10],
+        "at": int(time.time())}
+    (WORK / "verify_report.json").write_text(
+        json.dumps(verify, ensure_ascii=False, indent=1),
+        encoding="utf-8")
     PROG.update(95, "တင်နေတယ်")
     try:
+        if _ownership_lost():
+            print("ownership lost before upload; leaving release "
+                  "assets untouched", flush=True)
+            return
         for a in list_assets(rel):
             if a["name"] in ("output.mp4", "subtitles.srt"):
                 delete_asset(a["id"])
@@ -5574,11 +6442,28 @@ def main_render():
         upload_asset(rel, srt_path, "application/x-subrip")
     except Exception as e:
         fail("GitHub သို့ တင်", e)
+    if not verify.get("ok"):
+        fields = {"title": title, "stage": "verify_failed",
+                  "pct": 95, "result": video_url,
+                  "delivered": False, "verify": verify_summary,
+                  "label": "Subtitle စစ်ဆေးမှု မအောင်မြင်ဘူး"}
+        if CHAT_ID:
+            fields["chat_id"] = CHAT_ID
+        telegraph_upsert_status(fields)
+        if CHAT_ID:
+            tg("sendMessage", chat_id=CHAT_ID,
+               text="⚠️ Export ပြီးပေမယ့် subtitle ပါမပါ စစ်တာ "
+                    "မအောင်မြင်လို့ Done မလုပ်ထားဘူး\n"
+                    + "\n".join(verify_summary["failures"][:5])
+                    + f"\nDownload: {video_url}")
+        print("RENDER VERIFY FAILED", video_url, flush=True)
+        sys.exit(3)
     # 100% must mean "video is in the bot chat": mark delivering
     # first, deliver, and only then write stage done / pct 100.
     telegraph_upsert_status({"title": title, "stage": "delivering",
                              "pct": 97, "label": "Bot ကို ပို့နေတယ်",
-                             "result": video_url})
+                             "result": video_url,
+                             "verify": verify_summary})
     PROG.update(97, "Bot ကို ပို့နေတယ်")
     cover, cover_is_user = prepare_cover(entry, out, duration)
     delivered = False
@@ -5591,7 +6476,10 @@ def main_render():
         send_preview_clip(out, cfg)
     fields = {"title": title, "stage": "done", "pct": 100,
               "result": video_url, "delivered": bool(delivered),
-              "label": "ပြီးပါပြီ ✓"}
+              "label": "ပြီးပါပြီ ✓", "verify": verify_summary,
+              "ticket_snapshot": None,
+              **({"done_ticket_ts": TICKET_TS} if TICKET_TS
+                 else {})}
     if CHAT_ID:
         fields["chat_id"] = CHAT_ID
     telegraph_upsert_status(fields)
