@@ -23,6 +23,23 @@ on:
         required: false
         default: "draft"
         type: string
+      ticket_ts:
+        required: false
+        default: ""
+        type: string
+      force_run:
+        required: false
+        default: ""
+        type: string
+
+# One run per job+mode at a time (2026-12-23 duplicate draft/export
+# runs overwrote status and deleted delivered assets). Duplicates
+# queue, then the engine claim/terminal-ticket check exits them
+# fast. Empty job_id (manual) falls back to the run id so manual
+# jobs never serialise against each other.
+concurrency:
+  group: subtitle-${{ inputs.job_id || github.run_id }}-${{ inputs.mode }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -82,6 +99,8 @@ jobs:
           MESSAGE_ID: ${{ inputs.message_id }}
           JOB_ID: ${{ inputs.job_id }}
           MODE: ${{ inputs.mode }}
+          TICKET_TS: ${{ inputs.ticket_ts }}
+          FORCE_RUN: ${{ inputs.force_run }}
           TELEGRAPH_TOKEN: ${{ vars.TELEGRAPH_TOKEN }}
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}

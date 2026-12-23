@@ -6,32 +6,34 @@ on:
         required: false
         default: "523aeeeba6"
         type: string
+      force_preview:
+        required: false
+        default: ""
+        type: string
+# One preview send per job at a time; the delivered flag in
+# preview5.py suppresses re-sends across runs.
+concurrency:
+  group: preview5-${{ inputs.job_id }}
+  cancel-in-progress: false
 jobs:
   preview5:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-      - name: Cut 5min preview, send to subtitle bot
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg + requests
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install requests
+      - name: Cut 5min preview, send to subtitle bot (retry + flag)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN }}
+          STATUS_PATH: ${{ vars.STATUS_PATH }}
+          GH_REPO: ${{ github.repository }}
           JOB_ID: ${{ inputs.job_id }}
-        run: |
-          set -e
-          echo "== $JOB_ID =="
-          ffmpeg -y -loglevel error -t 300 -i "https://github.com/tuntango79-bridge/subtitle-engine/releases/download/job-$JOB_ID/output.mp4" \
-            -vf "scale=720:1280:force_original_aspect_ratio=decrease:flags=lanczos,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1" \
-            -c:v libx264 -preset veryfast -crf 20 -profile:v high -level 4.1 -maxrate 1072k -bufsize 2144k \
-            -c:a aac -b:a 128k -movflags +faststart "preview5-$JOB_ID.mp4"
-          ls -la "preview5-$JOB_ID.mp4"
-          ffmpeg -y -loglevel error -ss 10 -i "preview5-$JOB_ID.mp4" -frames:v 1 -vf "scale=180:320" -q:v 5 "thumb-$JOB_ID.jpg"
-          resp=$(curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendVideo" \
-            -F chat_id=6404771660 \
-            -F video=@"preview5-$JOB_ID.mp4" \
-            -F thumbnail=@"thumb-$JOB_ID.jpg" \
-            -F caption="Preview ၅ မိနစ် ✓" \
-            -F width=720 -F height=1280 -F duration=300 -F supports_streaming=true)
-          echo "$resp" | head -c 500; echo
-          echo "$resp" | grep -q '"ok":true' || { echo "sendVideo FAILED"; exit 1; }
-          echo DONE
+          FORCE_PREVIEW: ${{ inputs.force_preview }}
+        run: python preview5.py
