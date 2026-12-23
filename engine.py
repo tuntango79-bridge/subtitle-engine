@@ -231,6 +231,7 @@ DEFAULT_CFG = {"blur_enable": True, "blur_x": 0.1, "blur_y": 0.7475,
                "blur_w": 0.8, "blur_h": 0.05, "blur_strength": 50, "font_size": 3.2,
                "font_colour": "#ffffff", "caption_bg": False,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
+               "logo_image_b64": "", "logo_w_frac": 220 / 1080,
                "logo_x": 0.72, "logo_y": 0.02, "logo_colour": "#ffffff",
                "logo_style": "pill", "logo_bg": True, "volume": 1.0,
                "preview_minutes": 5,
@@ -284,6 +285,26 @@ def normalize_cfg(cfg):
         cfg["logo_style"] = "pill"
     cfg["logo_bg"] = cfg.get("logo_bg") is not False
     cfg["logo_text"] = str(cfg.get("logo_text") or "")[:40]
+    # Circular image logo (base64 PNG/JPEG, no data: prefix). Cap
+    # ~200k chars (~150KB image — plenty for a 220px logo); an
+    # oversized/invalid value is dropped whole, never truncated
+    # (a truncated base64 string would only fail at decode time).
+    _b64 = cfg.get("logo_image_b64")
+    _b64 = _b64.strip() if isinstance(_b64, str) else ""
+    if _b64.startswith("data:") and "," in _b64:
+        _b64 = _b64.split(",", 1)[1].strip()
+    _b64 = re.sub(r"\s+", "", _b64)
+    if len(_b64) > 200_000 or not re.fullmatch(
+            r"[A-Za-z0-9+/]*={0,2}", _b64):
+        _b64 = ""
+    cfg["logo_image_b64"] = _b64
+    try:
+        _frac = float(cfg.get("logo_w_frac", 220 / 1080))
+        if not (0.02 <= _frac <= 0.5):
+            raise ValueError
+        cfg["logo_w_frac"] = _frac
+    except Exception:
+        cfg["logo_w_frac"] = 220 / 1080
     for k, d in (("logo_x", 0.72), ("logo_y", 0.02)):
         try:
             cfg[k] = min(0.98, max(0.0, float(cfg.get(k, d))))
@@ -2619,14 +2640,52 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
 
 
 def render_logo_png(cfg, W, H, path):
-    """Text logo PNG (transparent) or None. Styles: pill / outline /
-    shadow / gradient, colour + pill-bg from cfg (logo_colour,
-    logo_style, logo_bg). Myanmar text via Noto Sans Myanmar + raqm
-    exactly like subtitle PNGs; Latin runs via DejaVu. Position
-    applied by ffmpeg overlay (logo_x/logo_y fractions, top-left)."""
+    """Logo PNG (transparent) or None. Image logo first: when
+    cfg logo_image_b64 (base64 PNG/JPEG) is set, the image is
+    centre-cropped square, resized to round(W * logo_w_frac)
+    (default 220/1080 -> 220px on a 1080-wide frame, scaling with
+    W) and given a circular alpha mask — no text logo is drawn.
+    Otherwise the text logo: styles pill / outline / shadow /
+    gradient, colour + pill-bg from cfg (logo_colour, logo_style,
+    logo_bg), Myanmar text via Noto Sans Myanmar + raqm exactly
+    like subtitle PNGs, Latin runs via DejaVu. Position applied
+    by the subtitle-track composite (logo_x/logo_y fractions,
+    top-left)."""
     cfg = normalize_cfg(cfg)
+    if not cfg["logo_enable"]:
+        return None
+    if cfg["logo_image_b64"]:
+        import io
+        from PIL import Image, ImageDraw
+        try:
+            raw = base64.b64decode(cfg["logo_image_b64"])
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+        except Exception as e:
+            # Image was requested: never fall back to a text logo
+            # the user did not ask for.
+            print("logo image decode failed, no logo:", e, flush=True)
+            return None
+        side = min(im.width, im.height)
+        left, top = (im.width - side) // 2, (im.height - side) // 2
+        im = im.crop((left, top, left + side, top + side))
+        size = max(8, round(W * cfg["logo_w_frac"]))
+        im = im.resize((size, size), Image.LANCZOS)
+        # Circular mask supersampled 4x so the rim is anti-aliased,
+        # multiplied into any alpha the source already carries.
+        ss = 4
+        mask = Image.new("L", (size * ss, size * ss), 0)
+        ImageDraw.Draw(mask).ellipse(
+            [0, 0, size * ss - 1, size * ss - 1], fill=255)
+        mask = mask.resize((size, size), Image.LANCZOS)
+        alpha = im.getchannel("A")
+        im.putalpha(Image.composite(
+            alpha, Image.new("L", (size, size), 0), mask))
+        path = pathlib.Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        im.save(path)
+        return path
     text = cfg["logo_text"].strip()
-    if not cfg["logo_enable"] or not text:
+    if not text:
         return None
     from PIL import Image, ImageDraw, ImageFont, ImageFilter
     glossy = cfg["logo_style"] in LOGO_GRADIENTS
@@ -2920,7 +2979,9 @@ def _verify_part_overlays(part_path, cues, plan, label="part",
         frame.unlink(missing_ok=True)
 
 
-def _subtitle_track(cues_rel, span, track_dir, fps=10):
+def _subtitle_track(cues_rel, span, track_dir, fps=10,
+                    logo_png=None, logo_x=0, logo_y=0,
+                    frame_w=None, frame_h=None, band_cy=None):
     """Render cues as ONE transparent frame sequence (10fps) for a
     single overlay. Chaining one overlay per cue PNG silently drops
     cues partway through a part (job 08884cb71b parts 1/11/22/28:
@@ -2928,24 +2989,46 @@ def _subtitle_track(cues_rel, span, track_dir, fps=10):
     single-frame and 1fps-loop inputs both affected, some cues
     dropped while later ones returned). One image2 sequence + one
     overlay reproduced every cue locally and rendered faster.
+    The logo is composited INTO every track frame (full-frame
+    canvas, overlay at 0:0) for the same reason: as a separate
+    1fps-loop overlay after the track it silently vanished for
+    whole stretches (job 08884cb71b output: logo missing
+    92-104s, 686-688s, 1332-1336s, 1657-1664s while subtitles
+    passed 882/882). One overlay total leaves nothing to drop.
     `cues_rel` = [(png_path, rel_start, rel_end)]. Returns
-    (pattern_path, fps) or (None, fps) when no cues."""
-    if not cues_rel:
+    (pattern_path, fps) or (None, fps) when no cues and no logo."""
+    if not cues_rel and not logo_png:
         return None, fps
     from PIL import Image
     track_dir = pathlib.Path(track_dir)
     track_dir.mkdir(parents=True, exist_ok=True)
     ims = [(Image.open(p).convert("RGBA"), s, e)
            for p, s, e in cues_rel]
-    W = max(im.width for im, _, _ in ims)
-    H = max(im.height for im, _, _ in ims)
-    canvases = []
-    for im, s, e in ims:
-        c = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        c.alpha_composite(im, ((W - im.width) // 2,
-                               (H - im.height) // 2))
-        canvases.append((c, s, e))
-    blank = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    if logo_png and frame_w and frame_h:
+        W, H = frame_w, frame_h
+        logo_im = Image.open(logo_png).convert("RGBA")
+        canvases = []
+        for im, s, e in ims:
+            c = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            c.alpha_composite(
+                im, ((W - im.width) // 2,
+                     (band_cy - im.height // 2)
+                     if band_cy is not None
+                     else (H - im.height) // 2))
+            c.alpha_composite(logo_im, (logo_x, logo_y))
+            canvases.append((c, s, e))
+        blank = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        blank.alpha_composite(logo_im, (logo_x, logo_y))
+    else:
+        W = max(im.width for im, _, _ in ims)
+        H = max(im.height for im, _, _ in ims)
+        canvases = []
+        for im, s, e in ims:
+            c = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            c.alpha_composite(im, ((W - im.width) // 2,
+                                   (H - im.height) // 2))
+            canvases.append((c, s, e))
+        blank = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     n = int(span * fps) + 1
     for k in range(n):
         tt = k / fps
@@ -3014,17 +3097,17 @@ def render(video, segs, cfg, duration, cb):
                     if e > w0 and s < w1]
         # No input -t (see make_preview): output -t below caps both
         # streams at the window span.
-        # Subtitles as ONE 5fps transparent track + one overlay
-        # (per-cue overlay chains silently drop cues — see
-        # _subtitle_track). Logo looped 1fps bounded by -t span.
+        # Subtitles+logo as ONE 10fps transparent track + one
+        # overlay (per-cue chains and the separate 1fps logo loop
+        # both silently drop overlays — see _subtitle_track).
         track, track_fps = _subtitle_track(
-            win_pngs, w1 - w0, WORK / "pngs" / f"track_{wi:03d}")
+            win_pngs, w1 - w0, WORK / "pngs" / f"track_{wi:03d}",
+            logo_png=logo_png, logo_x=plan["logo_x"],
+            logo_y=plan["logo_y"], frame_w=W, frame_h=H,
+            band_cy=band_cy)
         inputs = ["-ss", str(w0), "-i", str(video)]
         if track:
             inputs += ["-framerate", str(track_fps), "-i", str(track)]
-        if logo_png:
-            inputs += ["-loop", "1", "-framerate", "1",
-                       "-t", str(w1 - w0), "-i", str(logo_png)]
         fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
               ":flags=lanczos,setsar=1,"
               f"{CROP_9_16},scale={W}:{H}:flags=lanczos,"
@@ -3038,16 +3121,16 @@ def render(video, segs, cfg, duration, cb):
                       f"boxblur={plan['blur_r']}:2[blur]")
             fc.append(f"[ba][blur]overlay={bx}:{by}[vb]")
             base = "[vb]"
-        idx = 1
         if track:
-            fc.append(f"{base}[{idx}:v]overlay=(W-w)/2:"
-                      f"{band_cy}-h/2[vsub]")
+            # Logo in track = full-frame canvas at 0:0; no logo =
+            # subtitle-sized canvas centred on the band.
+            pos = "0:0" if logo_png else f"(W-w)/2:{band_cy}-h/2"
+            # eof_action=pass: default repeat makes overlay
+            # framesync drop the track at source PTS jumps (logo
+            # vanished 92-104s etc. even with logo in every track
+            # frame; setpts variants froze cue changes instead).
+            fc.append(f"{base}[1:v]overlay={pos}:eof_action=pass[vsub]")
             base = "[vsub]"
-            idx += 1
-        if logo_png:
-            fc.append(f"{base}[{idx}:v]overlay="
-                      f"{plan['logo_x']}:{plan['logo_y']}[vlogo]")
-            base = "[vlogo]"
         vol = plan.get("volume", 1.0)
         if audio and abs(vol - 1.0) > 0.001:
             fc.append(f"[0:a]volume={vol:.3f}[aout]")
@@ -3284,7 +3367,10 @@ def _part_manifest(part, w0, w1, pngs, plan, src_url, src_name):
                       "cw", "ch", "cx", "cy",
                       "blur", "bx", "by", "bw", "bh", "band_cy",
                       "volume", "logo_x", "logo_y", "blur_r", "audio")},
-            "logo": "logo.png" if plan.get("logo_png") else None}
+            # Logo is baked into the track frames; no separate
+            # logo input/overlay on the runner.
+            "logo": None,
+            "logo_in_track": bool(plan.get("logo_png"))}
 
 
 def _build_bundles(token, parts, pngs, plan, src_url, src_name,
@@ -3299,19 +3385,21 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name,
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("manifest.json",
                        json.dumps(man, ensure_ascii=False))
-            # Ship the 5fps subtitle track frames (one overlay on
-            # the runner; per-cue chains drop cues — see
+            # Ship the 10fps subtitle+logo track frames (one
+            # overlay on the runner; per-cue chains and the
+            # separate logo loop drop overlays — see
             # _subtitle_track). Cue PNGs stay local for verify.
             cues_rel = [(WORK / "pngs" / c["png"],
                          c["start"], c["end"]) for c in man["cues"]]
             track, _fps = _subtitle_track(
                 cues_rel, w1 - w0,
-                bdir / f"track_{token}_{i}")
+                bdir / f"track_{token}_{i}",
+                logo_png=logo_png, logo_x=plan["logo_x"],
+                logo_y=plan["logo_y"], frame_w=plan["W"],
+                frame_h=plan["H"], band_cy=plan["band_cy"])
             if track:
                 for f in sorted(track.parent.glob("f*.png")):
                     z.write(f, f"pngs/track/{f.name}")
-            if logo_png:
-                z.write(logo_png, "pngs/logo.png")
         bundles.append(zp)
     return bundles
 

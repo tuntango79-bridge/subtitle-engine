@@ -40,15 +40,18 @@ def build_cmd(man, source, png_dir, out):
     # while audio stopped at the span (silent/repeated export parts,
     # 2026-12-22). Output -t in cmd below caps both streams.
     inputs += ["-ss", str(w0), "-i", str(source)]
-    # Subtitles arrive as ONE 10fps transparent track sequence
-    # (pngs/track/f%04d.png) for a single overlay: per-cue overlay
-    # chains silently drop cues partway through a part (job
-    # 08884cb71b parts 1/11/22/28). In sync with engine.render.
+    # Subtitles+logo arrive as ONE 10fps transparent track
+    # sequence (pngs/track/f%04d.png) for a single overlay:
+    # per-cue overlay chains silently drop cues partway through
+    # a part (job 08884cb71b parts 1/11/22/28) and the separate
+    # 1fps logo loop silently vanished for whole stretches
+    # (92-104s etc.). Logo is baked into the track frames
+    # (full-frame canvas). In sync with engine.render.
     track = pathlib.Path(png_dir) / "track" / "f%04d.png"
     has_track = (pathlib.Path(png_dir) / "track").is_dir()
     if has_track:
         inputs += ["-framerate", "10", "-i", str(track)]
-    if man.get("logo"):
+    elif man.get("logo"):
         inputs += ["-loop", "1", "-framerate", "1",
                    "-t", str(w1 - w0),
                    "-i", str(pathlib.Path(png_dir) / man["logo"])]
@@ -74,14 +77,15 @@ def build_cmd(man, source, png_dir, out):
         fc.append(f"[ba][blur]overlay={plan['bx']}:{plan['by']}[vb]")
         base = "[vb]"
     band_cy = plan["band_cy"]
-    idx = 1
     if has_track:
-        fc.append(f"{base}[{idx}:v]overlay=(W-w)/2:"
-                  f"{band_cy}-h/2[vsub]")
+        pos = ("0:0" if man.get("logo_in_track")
+               else f"(W-w)/2:{band_cy}-h/2")
+        # eof_action=pass (see engine.render): default repeat
+        # drops the track/logo at source PTS jumps.
+        fc.append(f"{base}[1:v]overlay={pos}:eof_action=pass[vsub]")
         base = "[vsub]"
-        idx += 1
-    if man.get("logo"):
-        fc.append(f"{base}[{idx}:v]overlay="
+    elif man.get("logo"):
+        fc.append(f"{base}[1:v]overlay="
                   f"{plan.get('logo_x', 0)}:{plan.get('logo_y', 0)}"
                   "[vlogo]")
         base = "[vlogo]"
