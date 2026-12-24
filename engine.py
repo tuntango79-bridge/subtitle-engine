@@ -4144,10 +4144,10 @@ def download_asset(asset, dest):
     url = (f"https://api.github.com/repos/{GH_REPO}/releases/"
            f"assets/{asset['id']}")
     size = int(asset.get("size") or 0)
-    min_par = int(os.environ.get("DL_PARALLEL_MIN", str(64 << 20)))
+    min_par = int(os.environ.get("DL_PARALLEL_MIN", str(8 << 20)))
     if size >= min_par and not os.environ.get("DL_SINGLE"):
         try:
-            nparts = 8
+            nparts = 8 if size >= (64 << 20) else 4
             part = (size + nparts - 1) // nparts
             dest = pathlib.Path(dest)
             with open(dest, "wb") as f:
@@ -4418,7 +4418,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             # truncation must retry that part, never ship a film
             # with a missing chunk/subtitles.
             bad = set(pending) - set(arrived)
-            for i in arrived:
+            def _check_part(i):
                 w0, w1 = parts[i]
                 lp = local[i]
                 _, _, pd = ffprobe(lp, fallback=(plan['W'], plan['H'], w1 - w0))
@@ -4427,8 +4427,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                     print(f"render matrix: part {i} duration "
                           f"{pd:.1f}s != span {w1 - w0:.1f}s",
                           flush=True)
-                    bad.add(i)
-                    continue
+                    return i
                 part_cues = [(p, s - w0, e - w0)
                              for p, s, e in pngs
                              if e > w0 and s < w1]
@@ -4437,7 +4436,12 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                         label=f"matrix {lp.name}", span=w1 - w0):
                     print(f"render matrix: part {i} overlays "
                           "missing", flush=True)
-                    bad.add(i)
+                    return i
+                return None
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for r in ex.map(_check_part, arrived):
+                    if r is not None:
+                        bad.add(r)
             pending = bad
             if not pending:
                 break
@@ -5010,20 +5014,45 @@ def _vad_speech_intervals(video):
             return [], []
         audio = np.frombuffer(raw[i + 8:], dtype=np.int16)
         audio = audio.astype(np.float32) / 32768.0
-        sess = ort.InferenceSession(
-            model, providers=["CPUExecutionProvider"])
-        state = np.zeros((2, 1, 128), dtype=np.float32)
-        sr = np.array(16000, dtype=np.int64)
         win, ctx = 512, 64  # v5 model: 64-sample context prefix
-        context = np.zeros(ctx, dtype=np.float32)
-        probs = []
-        for j in range(0, len(audio) - win + 1, win):
-            chunk = np.concatenate(
-                [context, audio[j:j + win]]).reshape(1, win + ctx)
-            out, state = sess.run(
-                None, {"input": chunk, "state": state, "sr": sr})
-            probs.append(float(out[0][0]))
-            context = audio[j + win - ctx:j + win]
+        nwin = max(0, (len(audio) - win) // win + 1)
+        # Parallel VAD: the stateful 512-sample loop is serial
+        # Python+ONNX (~3.5min for 55min film, measured
+        # 2026-12-24) and gated ASR. Split windows into 4 spans,
+        # each with its own session/state and a 2s warm-up whose
+        # probs are discarded, so boundary state matches the
+        # serial run closely; intervals then merge as before.
+        def _vad_span(a, b):
+            sess = ort.InferenceSession(
+                model, providers=["CPUExecutionProvider"])
+            state = np.zeros((2, 1, 128), dtype=np.float32)
+            sr = np.array(16000, dtype=np.int64)
+            warm = min(a, 62)  # ~2s of windows
+            j0 = (a - warm) * win
+            context = (audio[j0 - ctx:j0] if j0 >= ctx
+                       else np.zeros(ctx, dtype=np.float32))
+            out_p = []
+            for k in range(a - warm, b):
+                j = k * win
+                chunk = np.concatenate(
+                    [context, audio[j:j + win]]).reshape(
+                        1, win + ctx)
+                out, state = sess.run(
+                    None, {"input": chunk, "state": state,
+                           "sr": sr})
+                if k >= a:
+                    out_p.append(float(out[0][0]))
+                context = audio[j + win - ctx:j + win]
+            return out_p
+        nworkers = max(1, min(4, os.cpu_count() or 1))
+        if nwin < 4000:
+            nworkers = 1
+        bounds = [(round(i * nwin / nworkers),
+                   round((i + 1) * nwin / nworkers))
+                  for i in range(nworkers)]
+        with ThreadPoolExecutor(max_workers=nworkers) as ex:
+            probs = [p for part in ex.map(
+                lambda ab: _vad_span(*ab), bounds) for p in part]
         # prob runs -> intervals; bridge gaps <0.3s (within a
         # sentence), drop blips <0.1s, pad each side so quiet
         # onsets/tails are not gated out.
@@ -5514,13 +5543,13 @@ def _straggler_due(elapsed, got, nch, redispatched):
     if got >= nch:
         return False
     if redispatched == 0:
-        return elapsed > 270 or (elapsed > 150 and got * 5 >= nch * 3)
+        return elapsed > 210 or (elapsed > 120 and got * 5 >= nch * 3)
     if redispatched == 1:
-        return elapsed > 420
+        return elapsed > 330
     if redispatched == 2:
-        return elapsed > 540
+        return elapsed > 450
     if redispatched == 3:
-        return elapsed > 660
+        return elapsed > 570
     return False
 
 
@@ -5996,12 +6025,16 @@ def main_draft():
     if not resumed:
         wav = WORK / "audio.wav"
         try:
-            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i",
-                   str(video), "-vn", "-ar", "16000", "-ac", "1"]
-            if cfg.get("sample"):
-                cmd += ["-t", "60"]
-            cmd += [str(wav)]
-            subprocess.run(cmd, check=True)
+            vad_wav = WORK / "vad_16k.wav"
+            if vad_wav.exists() and not cfg.get("sample"):
+                wav = vad_wav  # same 16k mono extract; reuse
+            else:
+                cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i",
+                       str(video), "-vn", "-ar", "16000", "-ac", "1"]
+                if cfg.get("sample"):
+                    cmd += ["-t", "60"]
+                cmd += [str(wav)]
+                subprocess.run(cmd, check=True)
             asr_prompt = (title or "")[:200]
             if cfg.get("glossary"):
                 asr_prompt += ". " + str(cfg["glossary"])[:400]
@@ -6240,6 +6273,29 @@ def main_draft():
     else:
         tg("sendMessage", chat_id=CHAT_ID, text=done_text)
     print("DRAFT DONE", preview_url, flush=True)
+    # Draft->export overlap (AUTO_RENDER=1, link->bot auto flow):
+    # render in THIS run while previews fill in, instead of
+    # watcher poll + a fresh runner setup + source re-probe
+    # (~3-5min serial, measured 2026-12-24). Only when an export
+    # ticket already exists for this job; editor flow unchanged.
+    render_thread = None
+    if os.environ.get("AUTO_RENDER") and EXPORTS_PATH:
+        _entries = _telegraph_read_strict(EXPORTS_PATH) or []
+        if any(isinstance(e, dict)
+               and str(e.get("job_id")) == str(JOB_ID)
+               for e in _entries):
+            def _render_bg():
+                try:
+                    main_render()
+                except SystemExit as e:
+                    print("auto-render exited:", e.code,
+                          flush=True)
+                except Exception as e:
+                    print("auto-render failed:", e, flush=True)
+            render_thread = threading.Thread(
+                target=_render_bg, daemon=True)
+            render_thread.start()
+            print("auto-render started in draft run", flush=True)
     # Fill-in: finish preview encode/upload, then republish with
     # confirmed URLs. Failure here never un-readies the draft —
     # cues, source and export already work; log it only.
@@ -6270,6 +6326,8 @@ def main_draft():
     except Exception as e:
         print("preview fill-in failed (draft stays ready):", e,
               flush=True)
+    if render_thread is not None:
+        render_thread.join()
 
 
 def prepare_cover(entry, out_video, duration):
