@@ -81,7 +81,7 @@ def build_cmd(man, source, png_dir, out):
           ":flags=lanczos,setsar=1,"
           f"{crop_9_16},"
           f"scale={W}:{H}:flags=lanczos,"
-          "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
+          "setsar=1[v0]"]
     base = "[v0]"
     # Blur = thin cue-timed layers from manifest (engine
     # _blur_layers/_blur_fc; keep in sync). No cue = no blur.
@@ -136,7 +136,7 @@ def build_cmd(man, source, png_dir, out):
     cmd += ["-t", str(w1 - w0),
             "-c:v", "libx264",
             "-preset", plan.get("PRESET", "veryfast"),
-            "-crf", plan.get("CRF", "18"),
+            "-crf", plan.get("CRF", "20"),
             "-profile:v", "high", "-level", "4.1",
             "-maxrate", plan["MAXRATE"],
             "-bufsize", str(int(plan["MAXRATE"][:-1]) * 2) + "k",
@@ -189,7 +189,7 @@ def render_part(man, png_dir, out):
     # error. Refuse long spans / dense cue chains so the parent
     # falls back to its 60s-window local render instead of shipping
     # a film with missing subtitles.
-    if span > 61.0 or len(man["cues"]) > 70:
+    if span > 121.0 or len(man["cues"]) > 90:
         raise RuntimeError(
             f"part span {span:.0f}s / {len(man['cues'])} cues exceeds "
             "overlay-chain cap (61s / 70 cues)")

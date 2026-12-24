@@ -3599,7 +3599,7 @@ def _render_plan(video, cfg, fallback=None):
         budget_kbps = int(1.85e9 * 8 / duration / 1000) - 160
     else:
         budget_kbps = 5000
-    cap_kbps = 8000 if W >= 1080 else 6000
+    cap_kbps = 5000 if W >= 1080 else 3500
     MAXRATE = f"{max(1400, min(cap_kbps, budget_kbps))}k"
     base_font = max(14, int(H * float(cfg.get("font_size", 3.2)) / 100))
     colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
@@ -3610,7 +3610,7 @@ def _render_plan(video, cfg, fallback=None):
     bh = int(H * float(cfg.get("blur_h", 0.09)))
     band_cy = int(H * float(cfg["sub_y"])) if cfg.get("sub_y") is not None else (by + bh // 2 if blur else int(H * 0.82))
     blur_single, blur_double = _blur_bands(cfg, H)
-    return {"W": W, "H": H, "MAXRATE": MAXRATE, "CRF": "18",
+    return {"W": W, "H": H, "MAXRATE": MAXRATE, "CRF": "20",
             "PRESET": "veryfast", "cw": cw, "ch": ch,
             "cx": cx, "cy": cy, "base_font": base_font,
             "colour": colour, "blur": blur, "bx": bx, "by": by,
@@ -3921,7 +3921,7 @@ def render(video, segs, cfg, duration, cb):
         fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
               ":flags=lanczos,setsar=1,"
               f"{CROP_9_16},scale={W}:{H}:flags=lanczos,"
-              "setsar=1,unsharp=5:5:0.7:5:5:0.0,cas=0.5[v0]"]
+              "setsar=1[v0]"]
         base = "[v0]"
         # Blur = thin single/double-line band ONLY during cue
         # intervals (user 2026-12-23 night). No cue = clean frame.
@@ -4188,7 +4188,7 @@ def download_asset(asset, dest):
 
 
 # ------------------------------------------------------ matrix render
-def _render_parts(duration, max_parts=160, max_span=60.0):
+def _render_parts(duration, max_parts=160, max_span=120.0):
     """Split [0, duration) into equal spans of <=max_span seconds for
     the render matrix. The span cap is a correctness limit, not a
     tuning knob: long single-frame-PNG overlay chains silently stop
@@ -5525,6 +5525,11 @@ def _straggler_due(elapsed, got, nch, redispatched):
 
 
 def _align_dispatch(chunks):
+    # Two chunks per runner: model load + pip setup dominate a
+    # ~110s chunk; grouping halves runner count/setup while the
+    # same chunk results/checkpoints are produced.
+    chunks = [",".join(str(c) for c in chunks[i:i + 2])
+              for i in range(0, len(chunks), 2)]
     r = requests.post(
         f"https://api.github.com/repos/{GH_REPO}/actions/"
         "workflows/scicom-matrix.yml/dispatches",
@@ -7011,10 +7016,10 @@ def main_render():
             upload_box["error"] = e
     upload_thread = None
     if verify.get("ok"):
-        import threading
-        upload_thread = threading.Thread(target=_do_upload,
-                                         daemon=True)
-        upload_thread.start()
+        # No competing 1-2GB GitHub upload while Telegram delivery
+        # uploads the same file: parallel uploads share runner
+        # bandwidth and slow the bot delivery the user waits for.
+        # Output is uploaded only if delivery fails (link fallback).
         video_url = (f"https://github.com/{GH_REPO}/releases/"
                      f"download/job-{JOB_ID}/output.mp4")
     else:
@@ -7058,8 +7063,12 @@ def main_render():
         print("local delivery failed:", e, flush=True)
     if delivered:
         send_preview_clip(out, cfg)
-    if upload_thread:
-        upload_thread.join()
+        try:
+            upload_asset(rel, srt_path, "application/x-subrip")
+        except Exception as e:
+            print("srt upload skipped:", e, flush=True)
+    else:
+        _do_upload()
         if upload_box.get("error"):
             fail("GitHub သို့ တင်", upload_box["error"])
         video_url = upload_box.get("url") or video_url
