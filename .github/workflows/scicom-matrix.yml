@@ -68,4 +68,4 @@ jobs:
       - name: upload result
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "job-${{ inputs.job_id }}" "align_words_${{ matrix.chunk }}.json" --clobber
+        run: gh release upload "job-${{ inputs.job_id }}" align_words_*.json --clobber
