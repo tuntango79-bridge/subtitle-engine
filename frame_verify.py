@@ -154,24 +154,37 @@ def _mask_score(frame_img, png_path, W, H, band_cy):
             for xx in range(0, cue.width, step)
             if cp[xx, yy][3] >= 200
             and 0 <= x0 + xx < W and 0 <= y0 + yy < H]
-    # Light glyph pixels only: the thick black outline matches any
-    # dark scene (job d2489599dd gap frame scored 0.62 from a black
-    # gown with no subtitle present), while glyph colour does not
-    # (cue 0.54 vs gap 0.02 on that film).
+    # A real subtitle has BOTH light glyphs and their dark outline
+    # at the mask positions. Either colour alone false-matches:
+    # the black outline matches any dark scene (job d2489599dd gap
+    # scored 0.62 from a black gown), and white glyphs match a
+    # bright scene (job 9c36c6c2ad gap @2935.9s scored 0.32 from a
+    # white shirt/face, visually clean). Score = min(light, dark)
+    # so both must be present; fall back to whichever class exists
+    # for unusual cue colours.
     light = [m for m in mask if max(m[2]) > 180]
-    if len(light) >= 50:
-        mask = light
+    dark = [m for m in mask if max(m[2]) < 80]
     if not mask:
         return 1.0
     fr = frame_img
     if fr.size != (W, H):
         fr = fr.resize((W, H))
     fp = fr.load()
-    hit = sum(1 for xx, yy, (r, g, b) in mask
-              if abs(fp[x0 + xx, y0 + yy][0] - r)
-              + abs(fp[x0 + xx, y0 + yy][1] - g)
-              + abs(fp[x0 + xx, y0 + yy][2] - b) < 160)
-    return hit / len(mask)
+
+    def _score(points):
+        hit = sum(1 for xx, yy, (r, g, b) in points
+                  if abs(fp[x0 + xx, y0 + yy][0] - r)
+                  + abs(fp[x0 + xx, y0 + yy][1] - g)
+                  + abs(fp[x0 + xx, y0 + yy][2] - b) < 160)
+        return hit / len(points)
+
+    if len(light) >= 50 and len(dark) >= 50:
+        return min(_score(light), _score(dark))
+    if len(light) >= 50:
+        return _score(light)
+    if len(dark) >= 50:
+        return _score(dark)
+    return _score(mask)
 
 
 def _band_score(frame_img, cfg):
