@@ -1446,12 +1446,22 @@ def _download_for_probe(url):
         str(url).encode()).hexdigest()[:12] + ".mp4")
     if dest.exists() and dest.stat().st_size > 1_000_000:
         return dest
-    with requests.get(url, headers={"User-Agent": UA}, stream=True,
-                      timeout=300) as r:
+    # Cap at 64MB: probing needs headers/moov only. Downloading
+    # the whole 1.27GB source here cost ~19min of the 2026-12-24
+    # export (static ffprobe segfaults on the release URL, then
+    # this fallback pulled the entire film single-stream).
+    cap = 64 << 20
+    with requests.get(url, headers={"User-Agent": UA,
+                                    "Range": f"bytes=0-{cap-1}"},
+                      stream=True, timeout=300) as r:
         r.raise_for_status()
+        got = 0
         with open(dest, "wb") as f:
             for chunk in r.iter_content(1 << 20):
                 f.write(chunk)
+                got += len(chunk)
+                if got >= cap:
+                    break
     return dest
 
 
@@ -1473,6 +1483,13 @@ def ffprobe(path, fallback=None):
                         return res
                 except Exception as e:
                     errs.append(f"{fn.__name__}({t}): {e}")
+        _fb0 = fallback or (KNOWN_MEDIA.get("width"),
+                            KNOWN_MEDIA.get("height"),
+                            KNOWN_MEDIA.get("duration"))
+        if _fb0 and _fb0[0] and _fb0[1] and _fb0[2]:
+            # Complete known-media fallback: never download the
+            # film just to probe it (see _download_for_probe).
+            break
         if str(path).startswith("http") and len(targets) == 1:
             try:
                 targets.append(_download_for_probe(path))
@@ -4100,12 +4117,52 @@ def delete_asset(asset_id):
 
 
 def download_asset(asset, dest):
+    """Download a release asset. Large assets (source.mp4 ~1.3GB)
+    use 8 parallel Range streams: single-stream GitHub release
+    download measured ~1.1MB/s on 2026-12-24 (19.4min for the
+    export source pull, the whole export bottleneck), while the
+    asset CDN answers 206 ranges. Any range failure falls back
+    to the plain single-stream download; size is verified."""
     hdr = {"Authorization": f"Bearer {GH_TOKEN}", "User-Agent": UA,
            "Accept": "application/octet-stream"}
-    with requests.get(
-            f"https://api.github.com/repos/{GH_REPO}/releases/assets/"
-            f"{asset['id']}", headers=hdr, stream=True,
-            timeout=3600) as r:
+    url = (f"https://api.github.com/repos/{GH_REPO}/releases/"
+           f"assets/{asset['id']}")
+    size = int(asset.get("size") or 0)
+    min_par = int(os.environ.get("DL_PARALLEL_MIN", str(64 << 20)))
+    if size >= min_par and not os.environ.get("DL_SINGLE"):
+        try:
+            nparts = 8
+            part = (size + nparts - 1) // nparts
+            dest = pathlib.Path(dest)
+            with open(dest, "wb") as f:
+                f.truncate(size)
+            def _range(i):
+                a = i * part
+                b = min(size, a + part) - 1
+                if a > b:
+                    return
+                h = dict(hdr, Range=f"bytes={a}-{b}")
+                with requests.get(url, headers=h, stream=True,
+                                  timeout=3600) as r:
+                    if r.status_code != 206:
+                        raise RuntimeError(
+                            f"range {i}: HTTP {r.status_code}")
+                    with open(dest, "r+b") as f:
+                        f.seek(a)
+                        for chunk in r.iter_content(1 << 20):
+                            f.write(chunk)
+            with ThreadPoolExecutor(max_workers=nparts) as ex:
+                list(ex.map(_range, range(nparts)))
+            if dest.stat().st_size != size:
+                raise RuntimeError("parallel download size mismatch")
+            print(f"download_asset parallel {asset.get('name')} "
+                  f"{size} bytes x{nparts}", flush=True)
+            return dest
+        except Exception as e:
+            print(f"parallel download failed ({e}); single-stream",
+                  flush=True)
+    with requests.get(url, headers=hdr, stream=True,
+                      timeout=3600) as r:
         r.raise_for_status()
         with open(dest, "wb") as f:
             for chunk in r.iter_content(1 << 20):
@@ -5807,9 +5864,21 @@ def main_draft():
     # Per-film hardsub verdict (blur ON/OFF + band) from source
     # frames; stored in job.json/JobFix index so the editor inits
     # blur from it. cfg override unless settings set blur_auto false.
-    hardsub = detect_hardsub(video, full_dur)
-    if cfg.get("blur_auto") is not False:
-        cfg = apply_hardsub(cfg, hardsub)
+    # Hardsub verdict is only consumed at publish (job.json /
+    # editor init); ASR/translate/align never read it. Run the
+    # ~4.5min OCR scan in background overlapping those stages
+    # instead of serially before them (2026-12-24 profile:
+    # draft 27.6min, hardsub serial block ~4.5min of it).
+    hardsub_box = {}
+    def _hardsub_bg():
+        try:
+            hardsub_box["v"] = detect_hardsub(video, full_dur)
+        except Exception as e:
+            hardsub_box["v"] = None
+            print("hardsub bg failed:", e, flush=True)
+    hardsub_thread = threading.Thread(target=_hardsub_bg,
+                                      daemon=True)
+    hardsub_thread.start()
     # Preview encode is CPU work; ASR/translation/alignment are
     # network/remote work. Run previews in a background thread from
     # here so they overlap those stages instead of adding their own
@@ -6074,6 +6143,10 @@ def main_draft():
                  f"{len(_missing)} ခု တွေ့တယ် — "
                  f"ဒီအတိုင်း export လုပ်ရင် စာတန်းကျန်ခဲ့မယ်\n"
                  + _lines)
+    hardsub_thread.join()
+    hardsub = hardsub_box.get("v")
+    if cfg.get("blur_auto") is not False:
+        cfg = apply_hardsub(cfg, hardsub)
     job_path = WORK / "job.json"
     job_path.write_text(json.dumps(
         {"job_id": JOB_ID, "src_url": SRC_URL, "title": title,
