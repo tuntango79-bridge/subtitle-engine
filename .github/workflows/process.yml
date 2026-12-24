@@ -31,6 +31,10 @@ on:
         required: false
         default: ""
         type: string
+      auto_render:
+        required: false
+        default: ""
+        type: string
 
 # One run per job+mode at a time (2026-12-23 duplicate draft/export
 # runs overwrote status and deleted delivered assets). Duplicates
@@ -149,6 +153,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           TICKET_TS: ${{ inputs.ticket_ts }}
           FORCE_RUN: ${{ inputs.force_run }}
+          AUTO_RENDER: ${{ inputs.auto_render }}
           TELEGRAPH_TOKEN: ${{ secrets.TELEGRAPH_TOKEN || vars.TELEGRAPH_TOKEN }}
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
