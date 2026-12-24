@@ -55,7 +55,7 @@ jobs:
             ls -la align_input.json "$MEDIA"
           ) &
           FETCH_PID=$!
-          pip install --quiet -r align-requirements.txt
+          pip install --quiet --no-compile -r align-requirements.txt
           command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           wait $FETCH_PID
       - name: align chunk

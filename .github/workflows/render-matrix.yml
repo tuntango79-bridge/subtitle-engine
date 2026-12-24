@@ -23,6 +23,8 @@ jobs:
         part: ${{ fromJSON(inputs.parts) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: render_chunk.py
       # Static ffmpeg, cached: apt install stalled 14-20min and
       # timed out at 10min on some runners (2026-12-22, parts
       # 9/22/16 never rendered). A static tarball download is
