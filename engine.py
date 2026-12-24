@@ -3028,7 +3028,7 @@ def apply_hardsub(cfg, hardsub):
     geometry untouched (editor can still re-enable manually) but
     clears sub_y: no hardsub band to centre on, and a stale sub_y
     from another film/global settings would misplace the Burmese
-    line instead of the 0.90 default. Web applyHardsub mirrors."""
+    line instead of the 0.82 default. Web applyHardsub mirrors."""
     if not hardsub:
         return cfg
     cfg["blur_enable"] = bool(hardsub.get("blur_enable"))
@@ -3591,7 +3591,7 @@ def _render_plan(video, cfg, fallback=None):
     by = int(H * float(cfg.get("blur_y", 0.7275)))
     bw = int(W * float(cfg.get("blur_w", 1.0)))
     bh = int(H * float(cfg.get("blur_h", 0.09)))
-    band_cy = int(H * float(cfg["sub_y"])) if cfg.get("sub_y") is not None else (by + bh // 2 if blur else int(H * 0.90))
+    band_cy = int(H * float(cfg["sub_y"])) if cfg.get("sub_y") is not None else (by + bh // 2 if blur else int(H * 0.82))
     blur_single, blur_double = _blur_bands(cfg, H)
     return {"W": W, "H": H, "MAXRATE": MAXRATE, "CRF": "18",
             "PRESET": "veryfast", "cw": cw, "ch": ch,
