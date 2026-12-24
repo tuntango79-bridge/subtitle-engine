@@ -59,9 +59,13 @@ def build_cmd(man, source, png_dir, out):
     # 1fps logo loop silently vanished for whole stretches
     # (92-104s etc.). Logo is baked into the track frames
     # (full-frame canvas). In sync with engine.render.
-    track = pathlib.Path(png_dir) / "track" / "f%04d.png"
-    has_track = (pathlib.Path(png_dir) / "track").is_dir()
-    if has_track:
+    track_dir = pathlib.Path(png_dir) / "track"
+    concat_track = track_dir / "track.txt"
+    track = track_dir / "f%04d.png"
+    has_track = track_dir.is_dir()
+    if concat_track.exists():
+        inputs += ["-f", "concat", "-safe", "0", "-i", str(concat_track)]
+    elif has_track:
         inputs += ["-framerate", "10", "-i", str(track)]
     elif man.get("logo"):
         inputs += ["-loop", "1", "-framerate", "1",

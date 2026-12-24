@@ -3823,19 +3823,35 @@ def _subtitle_track(cues_rel, span, track_dir, fps=10,
                                    (H - im.height) // 2))
             canvases.append((c, s, e))
         blank = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    # Unique frames only + concat durations (2026-12-24 speed):
+    # a 60s part shipped 601 full-frame PNGs (~70MB with photo
+    # logo) although only ~15 cues+blank are distinct; bundle
+    # upload dominated export. Same 10fps slot decisions and
+    # byte-identical canvases, aggregated into runs. Verified
+    # offline: cue appears/disappears on exact slot boundaries.
+    uniq = [blank] + [c for c, _s, _e in canvases]
+    for i, c in enumerate(uniq):
+        c.save(track_dir / f"u{i:04d}.png", optimize=True)
     n = int(span * fps) + 1
+    runs = []
     for k in range(n):
         tt = k / fps
-        frame = blank
-        for c, s, e in canvases:
-            # Frame k displays over [tt, tt+1/fps): show the cue if
-            # that interval overlaps [s, e). Point-sampling tt alone
-            # delayed cues up to 1/fps past their start.
+        idx = 0
+        for j, (_c, s, e) in enumerate(canvases, 1):
             if s < tt + 1 / fps and e > tt:
-                frame = c
+                idx = j
                 break
-        frame.save(track_dir / f"f{k:04d}.png")
-    return track_dir / "f%04d.png", fps
+        if runs and runs[-1][0] == idx:
+            runs[-1][1] += 1
+        else:
+            runs.append([idx, 1])
+    lines = []
+    for idx, cnt in runs:
+        lines.append(f"file 'u{idx:04d}.png'")
+        lines.append(f"duration {cnt / fps:.3f}")
+    lines.append(f"file 'u{runs[-1][0]:04d}.png'")
+    (track_dir / "track.txt").write_text("\n".join(lines) + "\n")
+    return track_dir / "track.txt", fps
 
 
 def render(video, segs, cfg, duration, cb):
@@ -3901,7 +3917,7 @@ def render(video, segs, cfg, duration, cb):
             band_cy=band_cy)
         inputs = ["-ss", str(w0), "-i", str(video)]
         if track:
-            inputs += ["-framerate", str(track_fps), "-i", str(track)]
+            inputs += ["-f", "concat", "-safe", "0", "-i", str(track)]
         fc = ["[0:v]scale=trunc(iw*sar/2)*2:trunc(ih/2)*2"
               ":flags=lanczos,setsar=1,"
               f"{CROP_9_16},scale={W}:{H}:flags=lanczos,"
@@ -4220,11 +4236,12 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name,
     """One zip per part: manifest.json + that part's subtitle PNGs."""
     bdir = WORK / "render_bundles"
     bdir.mkdir(exist_ok=True)
-    bundles = []
-    for i, (w0, w1) in enumerate(parts):
+    bundles = [None] * len(parts)
+    def _one(i_w):
+        i, (w0, w1) = i_w
         man = _part_manifest(i, w0, w1, pngs, plan, src_url, src_name, segs=segs)
         zp = bdir / f"render_bundle_{token}_{i}.zip"
-        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_STORED) as z:
             z.writestr("manifest.json",
                        json.dumps(man, ensure_ascii=False))
             # Ship the 10fps subtitle+logo track frames (one
@@ -4240,9 +4257,11 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name,
                 logo_y=plan["logo_y"], frame_w=plan["W"],
                 frame_h=plan["H"], band_cy=plan["band_cy"])
             if track:
-                for f in sorted(track.parent.glob("f*.png")):
+                for f in sorted(track.parent.glob("u*.png")) + [track]:
                     z.write(f, f"pngs/track/{f.name}")
-        bundles.append(zp)
+        bundles[i] = zp
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(_one, enumerate(parts)))
     return bundles
 
 
@@ -4368,10 +4387,21 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             # --clobber uploads destroyed previously-good parts
             # 16/17 (2026-12-22).
             found = {}
+            # Download parts as they land (16 streams) instead of
+            # waiting for all then pulling ~1.5GB serially-ish:
+            # the post-render download tail was ~74min with the
+            # concat/upload on 2026-12-24.
+            dl_ex = ThreadPoolExecutor(max_workers=16)
+            dl_futs = {}
             while time.time() < deadline:
                 time.sleep(5)
                 found = {a["name"]: a for a in list_assets(rel)}
                 got = want & set(found)
+                for i in sorted(pending):
+                    nm = f"render_part_{token}_{i}.mp4"
+                    if nm in found and i not in dl_futs:
+                        dl_futs[i] = dl_ex.submit(
+                            download_asset, found[nm], local[i])
                 done_n = len(parts) - len(pending) + len(got)
                 cb(0.05 + 0.8 * done_n / len(parts))
                 print(f"render matrix: {done_n}/{len(parts)} "
@@ -4380,12 +4410,9 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                     break
             arrived = [i for i in sorted(pending)
                        if f"render_part_{token}_{i}.mp4" in found]
-            if arrived:
-                with ThreadPoolExecutor(max_workers=8) as ex:
-                    list(ex.map(
-                        lambda i: download_asset(
-                            found[f"render_part_{token}_{i}.mp4"],
-                            local[i]), arrived))
+            for i in arrived:
+                dl_futs[i].result()
+            dl_ex.shutdown()
             # Verify duration + overlays per part before trusting
             # the concat: a truncated part or silent overlay-chain
             # truncation must retry that part, never ship a film
@@ -5469,10 +5496,10 @@ def _align_nch(segs):
     that per-runner setup (pip torch + model cache restore +
     model load) repeats more than the tail it saves."""
     if not segs:
-        return 24
+        return 20
     span = max(0.0, segs[-1]["end"] - segs[0]["start"])
-    return max(24, min(60, math.ceil(span / 75.0),
-                        math.ceil(len(segs) / 15.0) or 24))
+    return max(20, min(40, math.ceil(span / 110.0),
+                        math.ceil(len(segs) / 20.0) or 20))
 
 
 def _straggler_due(elapsed, got, nch, redispatched):
@@ -6965,18 +6992,40 @@ def main_render():
         json.dumps(verify, ensure_ascii=False, indent=1),
         encoding="utf-8")
     PROG.update(95, "တင်နေတယ်")
-    try:
-        if _ownership_lost():
+    # Overlap release upload with Telegram delivery+preview when
+    # verify passed: both are single-stream uploads of the same
+    # 1.5GB file and serialising them was much of the export tail
+    # (2026-12-24). Verify-failed path still uploads first.
+    upload_box = {}
+    def _do_upload():
+        try:
+            if _ownership_lost():
+                upload_box["lost"] = True
+                return
+            for a in list_assets(rel):
+                if a["name"] in ("output.mp4", "subtitles.srt"):
+                    delete_asset(a["id"])
+            upload_box["url"] = upload_asset(rel, out, "video/mp4")
+            upload_asset(rel, srt_path, "application/x-subrip")
+        except Exception as e:
+            upload_box["error"] = e
+    upload_thread = None
+    if verify.get("ok"):
+        import threading
+        upload_thread = threading.Thread(target=_do_upload,
+                                         daemon=True)
+        upload_thread.start()
+        video_url = (f"https://github.com/{GH_REPO}/releases/"
+                     f"download/job-{JOB_ID}/output.mp4")
+    else:
+        _do_upload()
+        if upload_box.get("lost"):
             print("ownership lost before upload; leaving release "
                   "assets untouched", flush=True)
             return
-        for a in list_assets(rel):
-            if a["name"] in ("output.mp4", "subtitles.srt"):
-                delete_asset(a["id"])
-        video_url = upload_asset(rel, out, "video/mp4")
-        upload_asset(rel, srt_path, "application/x-subrip")
-    except Exception as e:
-        fail("GitHub သို့ တင်", e)
+        if upload_box.get("error"):
+            fail("GitHub သို့ တင်", upload_box["error"])
+        video_url = upload_box["url"]
     if not verify.get("ok"):
         fields = {"title": title, "stage": "verify_failed",
                   "pct": 95, "result": video_url,
@@ -7009,6 +7058,11 @@ def main_render():
         print("local delivery failed:", e, flush=True)
     if delivered:
         send_preview_clip(out, cfg)
+    if upload_thread:
+        upload_thread.join()
+        if upload_box.get("error"):
+            fail("GitHub သို့ တင်", upload_box["error"])
+        video_url = upload_box.get("url") or video_url
     fields = {"title": title, "stage": "done", "pct": 100,
               "result": video_url, "delivered": bool(delivered),
               "label": "ပြီးပါပြီ ✓", "verify": verify_summary,
