@@ -1551,6 +1551,122 @@ def has_audio(path):
     return True  # assume audio: dropping it silently is worse
 
 
+
+def probe_source_bitrate_kbps(path, duration=None):
+    """Source bitrate in kbps (video stream preferred, else format,
+    else local file size/duration), or None when unknown. Never
+    raises: an unknown bitrate keeps the old duration-budget cap in
+    _render_plan instead of killing the export (audit fix 6)."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type,bit_rate", "-show_entries",
+             "format=bit_rate,duration", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=120)
+        if r.returncode == 0:
+            d = json.loads(r.stdout)
+            for st in d.get("streams") or []:
+                if st.get("codec_type") == "video" \
+                        and st.get("bit_rate"):
+                    return max(1, int(st["bit_rate"]) // 1000)
+            fmt = d.get("format") or {}
+            if fmt.get("bit_rate"):
+                return max(1, int(fmt["bit_rate"]) // 1000)
+            duration = duration or float(fmt.get("duration") or 0)
+    except Exception as ex:
+        print(f"source bitrate probe skipped: {ex}", flush=True)
+    try:
+        p = pathlib.Path(path)
+        if duration and p.exists():
+            return max(1, int(p.stat().st_size * 8 / duration / 1000))
+    except Exception:
+        pass
+    return None
+
+
+_TEXT_SUB_CODECS = {"subrip", "srt", "mov_text", "webvtt", "ass",
+                    "ssa", "text", "ttml"}
+
+
+def _parse_srt(text):
+    """SRT text -> [{start, end, text}] sorted; tags stripped,
+    multi-line cues joined. Pure/offline-testable."""
+    cues = []
+    pat = re.compile(
+        r"(\d+):(\d\d):(\d\d)[,.](\d{1,3})\s*-->\s*"
+        r"(\d+):(\d\d):(\d\d)[,.](\d{1,3})[^\n]*\n"
+        r"(.*?)(?=\n\s*\n|\Z)", re.S)
+    for m in pat.finditer(text or ""):
+        g = m.groups()
+        t0 = (int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2])
+              + int(g[3].ljust(3, "0")) / 1000)
+        t1 = (int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6])
+              + int(g[7].ljust(3, "0")) / 1000)
+        body = re.sub(r"\{[^}]*\}", "", g[8])
+        body = re.sub(r"<[^>]+>", "", body)
+        body = " ".join(body.split())
+        if body and t1 > t0:
+            cues.append({"start": round(t0, 3), "end": round(t1, 3),
+                         "text": body})
+    cues.sort(key=lambda c: (c["start"], c["end"]))
+    return cues
+
+
+def probe_embedded_srt(path, duration=None):
+    """Embedded text-subtitle cues from the source itself (audit
+    fix 8: exact EN text+timing hierarchy top, never probed
+    before). Prefers English/default, skips forced + bitmap
+    (PGS/VobSub) streams. Returns cues or None; fail-open so a
+    probe failure falls back to ASR instead of killing the draft.
+    Sanity: >=10 cues and, when duration is known, the last cue
+    must not end past the film (wrong-stream guard)."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "s",
+             "-show_entries",
+             "stream=index,codec_name:stream_tags=language"
+             ":stream_disposition=default,forced",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            return None
+        streams = [s for s in (json.loads(r.stdout).get("streams")
+                               or [])
+                   if s.get("codec_name") in _TEXT_SUB_CODECS]
+        def _rank(s):
+            lang = ((s.get("tags") or {}).get("language") or "").lower()
+            disp = s.get("disposition") or {}
+            return (1 if disp.get("forced") else 0,
+                    0 if lang in ("eng", "en", "") else 1,
+                    0 if disp.get("default") else 1,
+                    int(s.get("index") or 0))
+        for s in sorted(streams, key=_rank):
+            if (s.get("disposition") or {}).get("forced"):
+                continue
+            x = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(path),
+                 "-map", f"0:{int(s['index'])}", "-f", "srt",
+                 "pipe:1"], capture_output=True, text=True,
+                timeout=300)
+            if x.returncode != 0:
+                continue
+            cues = _parse_srt(x.stdout)
+            if len(cues) < 10:
+                continue
+            if duration and cues[-1]["end"] > duration * 1.05 + 5:
+                print("embedded SRT rejected: last cue "
+                      f"{cues[-1]['end']:.1f}s past duration "
+                      f"{duration:.1f}s", flush=True)
+                continue
+            print(f"embedded SRT: {len(cues)} cues from stream "
+                  f"{s['index']} ({s.get('codec_name')})",
+                  flush=True)
+            return cues
+    except Exception as ex:
+        print(f"embedded SRT probe skipped: {ex}", flush=True)
+    return None
+
+
 PREVIEW_CHUNK_S = 300
 
 # 9:16 centre-crop computed by ffmpeg from the ACTUAL decoded frame
@@ -1679,6 +1795,33 @@ def push_previews_pages(paths):
         print("preview Pages push failed (release fallback):", e,
               flush=True)
         return []
+
+
+# ------------------------------------------------- checkpoint identity
+def _ckpt_fp(*parts):
+    """Stable fingerprint for checkpoint identity (audit fix 2).
+    A checkpoint is reused ONLY when every input that shaped it
+    matches: cues/lines + prompt (incl. glossary) + model +
+    duration/source. Legacy checkpoints without a fingerprint
+    are ignored (logged) instead of applied by index to new
+    cues — that was the poisoning path."""
+    h = hashlib.sha256()
+    for part in parts:
+        h.update(json.dumps(part, ensure_ascii=False,
+                            sort_keys=True,
+                            default=str).encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _ckpt_fp_ok(prog, fp, what):
+    if prog and prog.get("fp") == fp:
+        return True
+    if prog:
+        print(f"{what} checkpoint ignored: fingerprint "
+              f"mismatch/legacy (inputs changed) — redoing "
+              f"instead of reusing stale results", flush=True)
+    return False
 
 
 # ------------------------------------------------------------------ ASR
@@ -1909,6 +2052,16 @@ def _asr_boundaries(duration, speech=None):
     return bounds
 
 
+def _core_words(words, offset, core_a, core_b, last=False):
+    out = []
+    for w in words or []:
+        st, en = float(w["start"]) + offset, float(w["end"]) + offset
+        mid = (st + en) / 2
+        if core_a <= mid < core_b or (last and mid >= core_a):
+            out.append({"word": w["word"], "start": st, "end": en})
+    return out
+
+
 def transcribe(wav, duration, cb, ckpt_rel=None, prompt="",
                speech=None):
     """Groq ASR over ~240 s chunks cut at VAD silences, each chunk
@@ -1916,20 +2069,19 @@ def transcribe(wav, duration, cb, ckpt_rel=None, prompt="",
     kept only inside the chunk's core window, so overlap context
     prevents boundary-swallowed lines without duplicating them.
     Adaptively parallel (start 4, halve on 429); finished chunks
-    checkpointed to the job release (asr-progress.json v2, keyed
-    by src_url+duration+boundaries). cb: main thread only."""
+    checkpointed to the job release (asr-progress.json v3,
+    fingerprinted src+duration+bounds+prompt+models).
+    cb: main thread only."""
     chunks_dir = WORK / "chunks"
     chunks_dir.mkdir(exist_ok=True)
     bounds = _asr_boundaries(duration, speech)
     n = len(bounds) - 1
     results = [None] * n
+    asr_fp = _ckpt_fp("asr-v3", SRC_URL, round(float(duration), 2),
+                      bounds, prompt, _GROQ_MODELS)
     if ckpt_rel is not None:
         cand = _ckpt_download(ckpt_rel, "asr-progress.json")
-        if (cand and cand.get("src_url") == SRC_URL
-                and cand.get("asr_v") == 2
-                and cand.get("bounds") == bounds
-                and abs(float(cand.get("duration") or 0)
-                        - float(duration)) < 2):
+        if _ckpt_fp_ok(cand, asr_fp, "ASR") and cand:
             for k, v in (cand.get("chunks") or {}).items():
                 if str(k).isdigit() and int(k) < n and v:
                     results[int(k)] = (bounds[int(k)], v)
@@ -1945,7 +2097,8 @@ def transcribe(wav, duration, cb, ckpt_rel=None, prompt="",
         with ckpt_lock:
             _ckpt_upload(ckpt_rel, "asr-progress.json",
                          {"src_url": SRC_URL, "duration": duration,
-                          "asr_v": 2, "bounds": bounds,
+                          "asr_v": 3, "fp": asr_fp,
+                          "bounds": bounds,
                           "chunks": {str(i): results[i][1]
                                      for i in range(n)
                                      if results[i]}})
@@ -1975,12 +2128,13 @@ def transcribe(wav, duration, cb, ckpt_rel=None, prompt="",
                 for sg in data.get("segments", [])
                 if core_a <= sg["start"] + a < core_b
                 or (last and sg["start"] + a >= core_a)],
-            "words": [
-                {"word": w["word"], "start": w["start"] + a,
-                 "end": w["end"] + a}
-                for w in data.get("words", [])
-                if core_a <= w["start"] + a < core_b
-                or (last and w["start"] + a >= core_a)],
+            # Words assigned by MIDPOINT: start-in-core threw
+            # away words straddling a chunk boundary (audit
+            # missing-dialogue point); midpoint assigns each
+            # overlap word to exactly one chunk, none lost,
+            # none duplicated.
+            "words": _core_words(data.get("words", []), a,
+                                 core_a, core_b, last),
         }
         return i, core_a, data
 
@@ -2025,11 +2179,23 @@ def _drop_cap(n_cues):
 def build_cues(data):
     """prod.build_cues: words -> sentence cues; split at >=0.8s pauses
     and at commas when the running piece is already long."""
-    words = sorted([w for w in data.get("words", []) if w["end"] > w["start"]],
+    raw_words = data.get("words", [])
+    words = sorted([w for w in raw_words if w["end"] > w["start"]],
                    key=lambda w: w["start"])
+    if len(words) != len(raw_words):
+        print(f"build_cues: {len(raw_words) - len(words)} "
+              f"zero-duration ASR words reported+dropped",
+              flush=True)
     if not words:
-        return [{"start": s["start"], "end": s["end"], "text": s["text"].strip()}
-                for s in data.get("segments", []) if s["text"].strip()]
+        segs_in = data.get("segments", [])
+        out = [{"start": s["start"], "end": s["end"],
+                "text": s["text"].strip()}
+               for s in segs_in if s["text"].strip()]
+        if len(out) != len(segs_in):
+            print(f"build_cues: {len(segs_in) - len(out)} "
+                  f"empty ASR segments reported+dropped",
+                  flush=True)
+        return out
     sentences, cur = [], []
     for w in words:
         cur.append(w)
@@ -2068,6 +2234,47 @@ def build_cues(data):
 def clean_my(t):
     t = t.replace("၊", " ").replace("။", "")
     return re.sub(r"\s+", " ", t).strip()
+
+
+# Audit fix 1: small batches. 100-line text / 86-150-cue video
+# batches let one dropped+renumbered line shift dozens of
+# cues. Text 25 (20-30 band), video <=40 cues/chunk.
+TEXT_BATCH_LINES = 25
+VIDEO_MAX_CUES = 40
+
+
+def _proofread_lines(lines, where=""):
+    """Deterministic Burmese spelling fixes + flagged report
+    (audit fix 4). Applied to fresh translations (draft);
+    flags are printed, never silently rewritten beyond the
+    unambiguous misspelling table in quality_gate.py."""
+    try:
+        from quality_gate import proofread_my_text
+    except Exception as e:
+        print(f"proofread unavailable ({e}) — lines kept "
+              f"as translated, flagged in quality gate",
+              flush=True)
+        return list(lines)
+    out, fixed, flagged = [], 0, []
+    for i, line in enumerate(lines):
+        if not line or not str(line).strip():
+            out.append(line)
+            continue
+        new, flags = proofread_my_text(str(line))
+        if new != str(line):
+            fixed += 1
+        real = [f for f in flags
+                if not f.startswith("spelling fixed")]
+        if real:
+            flagged.append((i, real, str(line)[:50]))
+        out.append(new)
+    if fixed or flagged:
+        print(f"proofread{(' ' + where) if where else ''}: "
+              f"spelling fixed x{fixed}, flagged "
+              f"x{len(flagged)}"
+              + (f" e.g. {flagged[:3]}" if flagged else ""),
+              flush=True)
+    return out
 
 
 _GEMINI_MODELS = ["gemini-3.5-flash", "gemini-3-flash-preview"]
@@ -2202,93 +2409,144 @@ def _gemini_call(model, body, start_ki=0):
     raise _gemini_http_error(429)
 
 
-def _parse_numbered(text):
-    """Parse 'N. text' lines into {N: text}; unnumbered lines are
-    appended to the previous number when one is open."""
-    got = {}
-    cur = None
-    for raw in text.splitlines():
-        m = re.match(r"^\s*(\d+)\s*[.):\-]\s*(.*)$", raw)
-        if m:
-            cur = int(m.group(1))
-            got[cur] = m.group(2).strip()
-        elif cur is not None and raw.strip():
-            got[cur] = (got[cur] + " " + raw.strip()).strip()
+class StrictParseError(ValueError):
+    """Numbered-model-output violation: dropped / merged /
+    duplicated / renumbered / extra line. Caller retries the
+    WHOLE batch; repair-by-renumbering is how lag shipped."""
+
+
+def _parse_numbered(text, n=None, allow_dash=False):
+    """STRICT numbered parser (audit fix 1, mirrors
+    best_method.strict_parse_numbered): exactly lines 1..n,
+    once, in order, non-empty, nothing else. Unnumbered
+    continuation lines are REJECTED (the old lenient parser
+    appended them to the previous cue and let drop+renumber
+    shift a whole batch while the count still passed).
+    allow_dash: '—' (song/no-dialogue) counts as a line
+    (video path only; text path must produce real Burmese).
+    n=None infers n from the highest number but still
+    requires exact 1..n in order (legacy callers/tests)."""
+    got, order = {}, []
+    for raw in (text or "").splitlines():
+        if not raw.strip():
+            continue
+        m = re.match(r"^\s*(\d+)\s*[.):\-]\s*(.+?)\s*$", raw)
+        if not m:
+            raise StrictParseError(
+                f"unnumbered/extra line: {raw.strip()[:60]!r}")
+        num, val = int(m.group(1)), m.group(2).strip()
+        if num in got:
+            raise StrictParseError(f"duplicate number {num}")
+        if not val:
+            raise StrictParseError(f"empty line {num}")
+        if not allow_dash and val in ("—", "-", "–"):
+            raise StrictParseError(
+                f"dash/no-dialogue line {num} in text batch")
+        got[num] = val
+        order.append(num)
+    expect = list(range(1, (n if n is not None
+                            else max(order, default=0)) + 1))
+    if order != expect:
+        raise StrictParseError(
+            f"numbers {order} != 1..{expect[-1] if expect else 0} "
+            f"(dropped/merged/shifted)")
     return got
 
 
-def _translate_batch(model, batch, system_text, start_ki=0):
-    """One mega-batch call (up to ~100 lines). Returns {idx: my} with
-    idx local to the batch; missing indices get ONE repair call that
-    re-asks only for the missing lines."""
-    user = ("Translate each numbered line. Output ONLY the numbered "
-            "Burmese lines, same numbers, nothing else.\n\n"
-            + "\n".join(f"{j+1}. {s}" for j, s in enumerate(batch)))
+def _translate_batch(model, batch, system_text, start_ki=0,
+                     context_before=(), context_after=()):
+    """One SMALL text batch (<=TEXT_BATCH_LINES; audit fix 1).
+    Strict parser: exactly 1..N once, in order. Any violation
+    retries the WHOLE batch once — never repair-by-renumbering
+    (drop+renumber in a 100-line batch shipped dozens shifted).
+    Read-only unnumbered context lines (±4) keep pronouns/
+    names coherent across small batches; translating them
+    fails the strict parse and retries. Returns {1..N: my}."""
+    if len(batch) > TEXT_BATCH_LINES:
+        raise ValueError(
+            f"text batch {len(batch)} > {TEXT_BATCH_LINES} lines")
+    parts = ["Translate ONLY the numbered lines. Output ONLY "
+             "the numbered Burmese lines, same numbers, same "
+             "order, one line each, nothing else. Never drop, "
+             "merge, split or renumber a line."]
+    if context_before:
+        parts.append("Context before (do NOT translate):\n"
+                     + "\n".join(context_before))
+    parts.append("\n".join(f"{j + 1}. {t}"
+                           for j, t in enumerate(batch)))
+    if context_after:
+        parts.append("Context after (do NOT translate):\n"
+                     + "\n".join(context_after))
     body = {"system_instruction": {"parts": [{"text": system_text}]},
-            "contents": [{"parts": [{"text": user}]}],
+            "contents": [{"parts": [{"text": "\n\n".join(parts)}]}],
             "generationConfig": {"temperature": 0.3,
                                  "maxOutputTokens": 64000}}
-    d = _gemini_call(model, body, start_ki)
-    text = d["candidates"][0]["content"]["parts"][0]["text"]
-    got = _parse_numbered(text)
-    missing = [j for j in range(len(batch)) if j + 1 not in got
-               or not got[j + 1]]
-    if missing:
-        print(f"Gemini batch: {len(missing)} lines missing, repairing",
-              flush=True)
-        sub = [batch[j] for j in missing]
-        user2 = ("Translate each numbered line. Output ONLY the numbered "
-                 "Burmese lines, same numbers, nothing else.\n\n"
-                 + "\n".join(f"{j+1}. {s}" for j, s in enumerate(sub)))
-        body2 = {"system_instruction": {"parts": [{"text": system_text}]},
-                 "contents": [{"parts": [{"text": user2}]}],
-                 "generationConfig": {"temperature": 0.3,
-                                      "maxOutputTokens": 32000}}
-        d2 = _gemini_call(model, body2, start_ki)
-        got2 = _parse_numbered(
-            d2["candidates"][0]["content"]["parts"][0]["text"])
-        for k, j in enumerate(missing):
-            if k + 1 in got2 and got2[k + 1]:
-                got[j + 1] = got2[k + 1]
-    return got
+    last = None
+    for attempt in range(2):
+        d = _gemini_call(model, body, start_ki + attempt)
+        text, refusal = _gemini_text_of(d)
+        if refusal:
+            raise RuntimeError(f"Gemini refusal ({refusal})")
+        try:
+            return _parse_numbered(text, len(batch))
+        except StrictParseError as e:
+            last = e
+            print(f"Gemini batch strict-parse failed "
+                  f"({e}) — retrying WHOLE batch "
+                  f"({attempt + 1}/2)", flush=True)
+    raise last
 
 
 def gemini_translate(lines, system_text, ckpt_rel=None):
-    """Mega-batch translation on the approved model family only. The
-    free tier allows ~20 calls/day per model per project, so each
-    call carries 50 lines. No silent fallback to a weaker model —
-    quality stays at the approved level or the job fails. When
-    ckpt_rel is given, finished batches are checkpointed to the job
-    release after every batch, and a resumed run skips the batches
-    already done instead of paying for them twice."""
+    """Small-batch (25-line) translation on the approved model
+    family only; no silent fallback to a weaker model — the
+    model-switch retry below is logged. Checkpoint is
+    fingerprinted (lines+prompt/glossary+model+batch size,
+    audit fix 2): stale/legacy progress is ignored, never
+    applied by index to different cues. Finished batches are
+    checkpointed as they land."""
     model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
     out = [None] * len(lines)
     done = {}
+    fp = _ckpt_fp("trans-v2", lines, system_text, model,
+                  TEXT_BATCH_LINES)
     if ckpt_rel is not None:
         prog = _ckpt_download(ckpt_rel, "trans-progress.json")
-        if prog and isinstance(prog.get("done"), dict):
+        if _ckpt_fp_ok(prog, fp, "translation") and \
+                isinstance(prog.get("done"), dict):
             done = {int(k): v for k, v in prog["done"].items()
-                    if v and str(v).strip()}
+                    if str(k).isdigit() and v and str(v).strip()
+                    and 0 <= int(k) < len(out)}
             for idx, v in done.items():
-                if 0 <= idx < len(out):
-                    out[idx] = v
+                out[idx] = v
             print(f"translation checkpoint: {len(done)} lines "
                   f"already done", flush=True)
-    # 100-line batches, 10 in parallel across the key projects:
-    # sequential 50-line batches took ~13.5 min for one video
-    # (2026-12-13); parallel mega-batches target ~2-3 min.
-    B = 100
+    B = TEXT_BATCH_LINES
     todo = []
     for i in range(0, len(lines), B):
         batch = lines[i:i + B]
         if all(out[i + j] is not None for j in range(len(batch))):
             continue
         todo.append((i, batch))
+    ckpt_lock = threading.Lock()
+
+    def save_ckpt(cur_model):
+        if ckpt_rel is None:
+            return
+        with ckpt_lock:
+            _ckpt_upload(
+                ckpt_rel, "trans-progress.json",
+                {"fp": _ckpt_fp("trans-v2", lines, system_text,
+                                cur_model, TEXT_BATCH_LINES),
+                 "done": {str(k): v for k, v in done.items()}})
 
     def run_batch(item):
         i, batch = item
-        return i, _translate_batch(model, batch, system_text,
-                                   start_ki=(i // B))
+        return i, _translate_batch(
+            model, batch, system_text, start_ki=(i // B),
+            context_before=lines[max(0, i - 4):i],
+            context_after=lines[i + len(batch):
+                                i + len(batch) + 4])
 
     failed = []
     if todo:
@@ -2302,30 +2560,32 @@ def gemini_translate(lines, system_text, ckpt_rel=None):
                           flush=True)
                     failed.append(item)
                     continue
-                for j in range(len(todo_batch := lines[i:i + B])):
-                    out[i + j] = got.get(j + 1)
-                    if out[i + j]:
-                        done[i + j] = out[i + j]
+                for j in range(len(lines[i:i + B])):
+                    out[i + j] = got[j + 1]
+                    done[i + j] = out[i + j]
+                save_ckpt(model)
     if failed:
-        # model-switch fallback, sequential, same as before
+        # model-switch fallback, sequential, logged (not silent)
         if _GEMINI_MODEL_IDX[0] + 1 >= len(_GEMINI_MODELS):
             raise RuntimeError("Gemini batches failed, no fallback")
         _GEMINI_MODEL_IDX[0] += 1
         _SPENT_KEYS.clear()
         model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
-        print(f"switching model to {model}", flush=True)
+        print(f"switching model to {model} for "
+              f"{len(failed)} batches", flush=True)
         for i, batch in failed:
-            got = _translate_batch(model, batch, system_text)
+            got = _translate_batch(
+                model, batch, system_text,
+                context_before=lines[max(0, i - 4):i],
+                context_after=lines[i + len(batch):
+                                    i + len(batch) + 4])
             for j in range(len(batch)):
-                out[i + j] = got.get(j + 1)
-                if out[i + j]:
-                    done[i + j] = out[i + j]
-    if ckpt_rel is not None:
-        _ckpt_upload(ckpt_rel, "trans-progress.json",
-                     {"done": {str(k): v
-                               for k, v in done.items()}})
+                out[i + j] = got[j + 1]
+                done[i + j] = out[i + j]
+            save_ckpt(model)
     if any(v is None or not str(v).strip() for v in out):
         raise RuntimeError("Gemini returned a wrong line count")
+    out = _proofread_lines(out, where="text translation")
     flagged = sum(1 for v in out if _pronoun_flagged(v))
     if flagged:
         print(f"pronoun post-check (text path, no video to judge): "
@@ -2412,19 +2672,23 @@ class _RateLimiter:
             time.sleep(max(0.1, wait))
 
 
-def _video_chunks(cues, duration, chunk_s=VIDEO_CHUNK_S):
-    """Group cues into ~5-min chunks aligned to cue times: a chunk
-    starts at its first cue and takes every cue starting within
-    chunk_s of it, so no cue is split across clips and silent gaps
-    cost no request. Every cue lands in exactly one chunk.
-    Returns [{idxs: [global cue indexes], t0, t1}] with the clip
-    window padded 2 s around the first/last cue."""
+def _video_chunks(cues, duration, chunk_s=VIDEO_CHUNK_S,
+                  max_cues=VIDEO_MAX_CUES):
+    """Group cues into chunks aligned to cue times: a chunk
+    starts at its first cue and takes cues starting within
+    chunk_s of it AND at most max_cues cues (audit fix 1:
+    <=40; dense dialogue used to make 86-150-cue chunks where
+    one dropped line shifted the rest). No cue is split
+    across clips, silent gaps cost no request, every cue
+    lands in exactly one chunk. Returns [{idxs, t0, t1}]
+    with the clip window padded 2 s around first/last cue."""
     order = sorted(range(len(cues)),
                    key=lambda i: float(cues[i]["start"]))
     chunks, cur, first_start = [], [], None
     for i in order:
         st = float(cues[i]["start"])
-        if cur and st >= first_start + chunk_s:
+        if cur and (st >= first_start + chunk_s
+                    or len(cur) >= max_cues):
             chunks.append(cur)
             cur, first_start = [], None
         if not cur:
@@ -2475,16 +2739,20 @@ def _gemini_text_of(d):
 
 
 def _text_fallback_lines(model, lines, system_text, start_ki, limiter):
-    """Text-only translation of `lines`; returns {local_idx: my}.
-    Raises if any line is still missing — cues are never dropped."""
-    limiter.acquire(start_ki)
-    got = _translate_batch(model, lines, system_text, start_ki)
+    """Text-only translation of `lines` in <=25-line strict
+    batches (a 40-cue video chunk must not become one
+    40-line text batch); returns {local_idx: my}. Raises if
+    any line is missing — cues are never dropped."""
     out = {}
-    for j in range(len(lines)):
-        v = got.get(j + 1)
-        if v and str(v).strip():
-            out[j] = "" if str(v).strip() in ("—", "-", "–") \
-                else str(v).strip()
+    for i in range(0, len(lines), TEXT_BATCH_LINES):
+        sub = lines[i:i + TEXT_BATCH_LINES]
+        limiter.acquire(start_ki)
+        got = _translate_batch(
+            model, sub, system_text, start_ki,
+            context_before=lines[max(0, i - 4):i],
+            context_after=lines[i + len(sub):i + len(sub) + 4])
+        for j in range(len(sub)):
+            out[i + j] = str(got[j + 1]).strip()
     if len(out) != len(lines):
         raise RuntimeError(
             f"text fallback returned {len(out)}/{len(lines)} lines")
@@ -2568,7 +2836,13 @@ def _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs, out,
                   f"refused ({refusal}), keeping originals",
                   flush=True)
             return out
-        got = _parse_numbered(text)
+        try:
+            got = _parse_numbered(text, len(flagged))
+        except StrictParseError as e:
+            print(f"video chunk {chunk_no}: pronoun review "
+                  f"strict-parse failed ({e}), keeping "
+                  f"originals", flush=True)
+            return out
         fixed = 0
         for n, j in enumerate(flagged):
             v = got.get(n + 1)
@@ -2587,9 +2861,14 @@ def _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs, out,
 
 def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
                            video, start_ki, limiter, extract_sem):
-    """One video chunk -> {global cue idx: my} ('' = song/no
-    dialogue). Refusal or clip failure falls back to text-only for
-    the whole chunk; missing numbers are repaired text-only."""
+    """One video chunk (<=40 cues) -> {global cue idx: my}
+    ('' = audited song/no-dialogue). Strict parser: any
+    dropped/renumbered line retries the WHOLE chunk once,
+    then falls back text-only for the whole chunk — missing
+    numbers are never repaired piecemeal into a shifted set.
+    '—' drops are audited: substantive EN (>=3 content
+    words) labelled song is repaired text-only instead of
+    silently losing dialogue (audit fix 3)."""
     idxs = chunk["idxs"]
     lines = [cues[i]["text"] for i in idxs]
 
@@ -2637,56 +2916,82 @@ def _translate_video_chunk(model, chunk_no, chunk, cues, system_text,
                 "generationConfig": {"temperature": 0.3,
                                      "maxOutputTokens": 64000}}
 
-    limiter.acquire(start_ki)
-    try:
-        d = _gemini_call(model, body(True), start_ki)
-    except requests.HTTPError as e:
-        if getattr(e.response, "status_code", None) != 400:
-            raise
-        print(f"video chunk {chunk_no}: HTTP 400 with videoMetadata "
-              f"— retrying plain", flush=True)
+    got = None
+    for attempt in range(2):
         limiter.acquire(start_ki)
-        d = _gemini_call(model, body(False), start_ki)
-    text, refusal = _gemini_text_of(d)
-    if refusal:
-        return whole_text_fallback(f"refusal ({refusal})")
-    got = _parse_numbered(text)
-    out, missing = {}, []
+        try:
+            d = _gemini_call(model, body(True), start_ki)
+        except requests.HTTPError as e:
+            if getattr(e.response, "status_code", None) != 400:
+                raise
+            print(f"video chunk {chunk_no}: HTTP 400 with "
+                  f"videoMetadata — retrying plain", flush=True)
+            limiter.acquire(start_ki)
+            d = _gemini_call(model, body(False), start_ki)
+        text, refusal = _gemini_text_of(d)
+        if refusal:
+            return whole_text_fallback(f"refusal ({refusal})")
+        try:
+            got = _parse_numbered(text, len(idxs),
+                                  allow_dash=True)
+            break
+        except StrictParseError as e:
+            print(f"video chunk {chunk_no}: strict-parse "
+                  f"failed ({e}) — retrying WHOLE chunk "
+                  f"({attempt + 1}/2)", flush=True)
+    if got is None:
+        return whole_text_fallback("strict-parse failed twice")
+    out, dash_suspect = {}, []
+    _filler = {"uh", "um", "ah", "oh", "mm", "hmm", "yeah",
+               "ha", "haha", "ooh", "aah", "la", "na"}
     for j, i in enumerate(idxs):
-        v = got.get(j + 1)
-        if v is None or not str(v).strip():
-            missing.append(j)
-        elif str(v).strip() in ("—", "-", "–"):
-            out[i] = ""  # song / no dialogue: cue dropped by clean
+        v = str(got[j + 1]).strip()
+        if v in ("—", "-", "–"):
+            content = [w for w in re.findall(
+                r"[a-z']+", lines[j].lower())
+                if w not in _filler and len(w) > 1]
+            print(f"video chunk {chunk_no}: '—' song/no-"
+                  f"dialogue audit [{float(cues[i]['start']):.1f}s] "
+                  f"{lines[j][:60]!r}", flush=True)
+            if len(content) >= 3:
+                dash_suspect.append(j)
+            else:
+                out[i] = ""  # filler/song: audited drop
         else:
-            out[i] = str(v).strip()
-    if missing:
-        print(f"video chunk {chunk_no}: {len(missing)} lines "
-              f"missing, repairing text-only", flush=True)
+            out[i] = v
+    if dash_suspect:
+        print(f"video chunk {chunk_no}: {len(dash_suspect)} "
+              f"substantive lines labelled '—' — repairing "
+              f"text-only instead of dropping dialogue",
+              flush=True)
         try:
             local = _text_fallback_lines(
-                model, [lines[j] for j in missing], system_text,
-                start_ki, limiter)
-            for k, j in enumerate(missing):
+                model, [lines[j] for j in dash_suspect],
+                system_text, start_ki, limiter)
+            for k, j in enumerate(dash_suspect):
                 out[idxs[j]] = local[k]
         except Exception as e:
-            print(f"video chunk {chunk_no}: repair failed ({e}) "
-                  f"— keeping {len(missing)} cues untranslated "
-                  f"rather than losing the chunk", flush=True)
-            for j in missing:
+            print(f"video chunk {chunk_no}: '—' repair failed "
+                  f"({e}) — keeping {len(dash_suspect)} cues "
+                  f"untranslated rather than dropping them",
+                  flush=True)
+            for j in dash_suspect:
                 out[idxs[j]] = lines[j]
     out = _pronoun_review_chunk(model, chunk_no, chunk, cues, idxs,
                                 out, system_text, b64, start_ki,
                                 limiter)
     return out
 
-def _cues_fingerprint(cues):
-    import hashlib
-    h = hashlib.sha1()
-    for c in cues:
-        h.update(c["text"].encode("utf-8"))
-        h.update(b"\n")
-    return h.hexdigest()
+def _cues_fingerprint(cues, system_text="", model=""):
+    """Checkpoint identity for video translation (audit fix
+    2): cue text AND times + prompt/glossary + model. The
+    old text-only fingerprint reused translations when
+    timing/prompt/model changed under the same words."""
+    return _ckpt_fp(
+        "trans-video-v2",
+        [[round(float(c["start"]), 3), round(float(c["end"]), 3),
+          c["text"]] for c in cues],
+        system_text, model, VIDEO_MAX_CUES)
 
 
 def gemini_translate_video(cues, system_text, video, duration,
@@ -2698,13 +3003,14 @@ def gemini_translate_video(cues, system_text, video, duration,
     aligned with cues; '' means song/no-dialogue."""
     chunks = _video_chunks(cues, duration)
     done = {}
-    fp = _cues_fingerprint(cues)
+    model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+    fp = _cues_fingerprint(cues, system_text, model)
     if ckpt_rel is not None:
         prog = _ckpt_download(ckpt_rel, "trans-video-progress.json")
-        if (prog and prog.get("fp") == fp
-                and isinstance(prog.get("done"), dict)):
+        if _ckpt_fp_ok(prog, fp, "video translation") and \
+                isinstance(prog.get("done"), dict):
             done = {int(k): v for k, v in prog["done"].items()
-                    if 0 <= int(k) < len(cues)}
+                    if str(k).isdigit() and 0 <= int(k) < len(cues)}
             print(f"video translation checkpoint: {len(done)} lines "
                   f"already done", flush=True)
     todo = [(n, ch) for n, ch in enumerate(chunks)
@@ -2715,14 +3021,17 @@ def gemini_translate_video(cues, system_text, video, duration,
                                      else 0)
     ckpt_lock = threading.Lock()
 
+    cur_model = [model]
+
     def save_ckpt():
         if ckpt_rel is None:
             return
         with ckpt_lock:
-            _ckpt_upload(ckpt_rel, "trans-video-progress.json",
-                         {"fp": fp,
-                          "done": {str(k): v
-                                   for k, v in done.items()}})
+            _ckpt_upload(
+                ckpt_rel, "trans-video-progress.json",
+                {"fp": _cues_fingerprint(cues, system_text,
+                                         cur_model[0]),
+                 "done": {str(k): v for k, v in done.items()}})
 
     def run_chunks(items, model):
         limiter = _RateLimiter(n_buckets)
@@ -2749,12 +3058,12 @@ def gemini_translate_video(cues, system_text, video, duration,
         return failed
 
     if todo:
-        model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
         failed = run_chunks(todo, model)
         if failed and _GEMINI_MODEL_IDX[0] + 1 < len(_GEMINI_MODELS):
             _GEMINI_MODEL_IDX[0] += 1
             _SPENT_KEYS.clear()
             model = _GEMINI_MODELS[_GEMINI_MODEL_IDX[0]]
+            cur_model[0] = model
             print(f"switching model to {model} for "
                   f"{len(failed)} chunks", flush=True)
             failed = run_chunks(failed, model)
@@ -2789,7 +3098,9 @@ def gemini_translate_video(cues, system_text, video, duration,
               f"{missing_idx[:20]}", flush=True)
         for i in missing_idx:
             done[i] = cues[i]["text"]
-    return [done[i] for i in range(len(cues))]
+    return _proofread_lines(
+        [done[i] for i in range(len(cues))],
+        where="video translation")
 
 
 # ------------------------------------------------------------------ OCR
@@ -3200,9 +3511,32 @@ def _hex_rgb(h):
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
 
 
+
+_RAQM_OK = None
+
+
+def _require_raqm():
+    """Hard-fail when libraqm is missing (audit fix 5/8): Pillow
+    silently falls back to basic layout without it and Myanmar
+    shaping scrambles — shipping that is worse than no render."""
+    global _RAQM_OK
+    if _RAQM_OK is None:
+        try:
+            from PIL import features
+            _RAQM_OK = bool(features.check("raqm"))
+        except Exception:
+            _RAQM_OK = False
+    if not _RAQM_OK:
+        raise RuntimeError(
+            "libraqm missing in Pillow — refusing to render "
+            "scrambled Myanmar subtitles")
+    return True
+
+
 def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
     """prod.render_pngs2: FastMM-style PNG subs, NEVER truncated — the
     font shrinks until the cue fits 2 lines (more only at floor size)."""
+    _require_raqm()
     from PIL import Image, ImageDraw, ImageFont
     png_dir = pathlib.Path(png_dir)
     png_dir.mkdir(parents=True, exist_ok=True)
@@ -3220,12 +3554,9 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
                     path, size, layout_engine=ImageFont.Layout.RAQM)
                 break
             except Exception as e:
+                # No non-RAQM fallback: basic layout scrambles
+                # Myanmar (audit). Try the next font, then fail.
                 last_err = e
-                try:
-                    f_my = ImageFont.truetype(path, size)
-                    break
-                except Exception as e2:
-                    last_err = e2
         if f_my is None:
             raise RuntimeError(f"no usable Myanmar font: {last_err}")
         for path in LA_FONTS:
@@ -3379,10 +3710,11 @@ def render_logo_png(cfg, W, H, path):
     from PIL import Image, ImageDraw, ImageFont, ImageFilter
     glossy = cfg["logo_style"] in LOGO_GRADIENTS
     size = max(16, int(H * (0.036 if glossy else 0.030)))
-    try:
+    if any(ord(c) >= 0x1000 for c in text):
+        _require_raqm()  # Myanmar logo: no scrambled fallback
         f_my = ImageFont.truetype(MY_FONT, size,
                                   layout_engine=ImageFont.Layout.RAQM)
-    except Exception:
+    else:
         f_my = ImageFont.truetype(MY_FONT, size)
     f_la = ImageFont.truetype(LA_FONT, size)
     parts, cur, cur_la = [], "", None
@@ -3489,17 +3821,28 @@ def _blur_bands(cfg, H):
 
 
 def _blur_layers(segs, plan, w0, w1):
-    """Cue-timed thin blur layers for one window/part.
-
-    Grouped by (band, width bucket) so a 60s part needs <=8 overlay
-    layers, each enabled only during its cue intervals (padded
-    -0.20/+0.25s for hardsub/cue offset, gaps <0.35s merged).
-    No cue = no blur (user 2026-12-23: always-visible band).
-    Width from English line length; two-line when en > 24 chars."""
+    """ONE cue-timed blur layer for one window/part (audit fix 6:
+    up to 8 boxblur branches were evaluated every frame; one
+    crop+boxblur+overlay pass instead). Geometry is the union the
+    window needs: double band when any cue is two-line, else the
+    single band; width = widest cue from the MEASURED hardsub
+    char width (plan blur_char_w, detected per film — was guessed
+    from char-count buckets while the measurement sat unused),
+    bucket guess only when no measurement exists. Intervals are
+    cue times padded onset-80ms / offset+120ms (audit hardsub
+    window pads; was -0.20/+0.25 on cue times), gaps <0.35s
+    merged. No cue = no blur. Returns [] or a 1-element list;
+    render_chunk.py collapses legacy multi-layer bundles the
+    same way."""
     if not plan.get("blur"):
         return []
     W = plan["W"]
-    groups = {}
+    char_w = plan.get("blur_char_w")
+    try:
+        char_w = float(char_w) if char_w else None
+    except (TypeError, ValueError):
+        char_w = None
+    ivs, any_double, max_wf = [], False, 0.0
     for seg in segs or []:
         s = float(seg.get("start", 0)); e = float(seg.get("end", s))
         if e <= w0 or s >= w1:
@@ -3507,24 +3850,28 @@ def _blur_layers(segs, plan, w0, w1):
         en = str(seg.get("en") or "")
         est = len(en) if en else int(len(str(seg.get("my") or "")) * 1.6)
         double = est > 24 or "\n" in en
+        any_double = any_double or double
         line_len = min(est, int(est * 0.78) + 2) if double else est
-        wf = (0.45 if line_len <= 10 else 0.65 if line_len <= 16
-              else 0.85 if line_len <= 22 else 0.97)
-        y, h = plan["blur_double"] if double else plan["blur_single"]
-        bw = int(W * wf); bx = (W - bw) // 2
-        key = (bx, y, bw, h)
-        groups.setdefault(key, []).append(
-            (max(0.0, s - w0 - 0.20), min(w1 - w0, e - w0 + 0.25)))
-    layers = []
-    for (bx, y, bw, h), ivs in sorted(groups.items()):
-        merged = []
-        for s, e in sorted(ivs):
-            if merged and s - merged[-1][1] < 0.35:
-                merged[-1][1] = max(merged[-1][1], e)
-            else:
-                merged.append([round(s, 3), round(e, 3)])
-        layers.append([bx, y, bw, h, merged])
-    return layers
+        if char_w:
+            wf = line_len * char_w + 0.04  # measured + side pads
+        else:
+            wf = (0.45 if line_len <= 10 else 0.65 if line_len <= 16
+                  else 0.85 if line_len <= 22 else 0.97)
+        max_wf = max(max_wf, min(0.97, max(0.30, wf)))
+        ivs.append((max(0.0, s - w0 - 0.08),
+                    min(w1 - w0, e - w0 + 0.12)))
+    if not ivs:
+        return []
+    y, h = plan["blur_double"] if any_double else plan["blur_single"]
+    bw = max(2, int(W * max_wf) // 2 * 2)
+    bx = (W - bw) // 2
+    merged = []
+    for s, e in sorted(ivs):
+        if merged and s - merged[-1][1] < 0.35:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([round(s, 3), round(e, 3)])
+    return [[bx, y, bw, h, merged]]
 
 
 def _blur_radius(blur_r, crop_h):
@@ -3586,7 +3933,14 @@ def _render_plan(video, cfg, fallback=None):
     # the cropped source really carries that much detail. A smaller
     # crop is lanczos-upscaled so burned subtitles/logo stay crisp;
     # the video detail itself can never exceed the source.
-    if cw >= 1000:
+    # Audit fix 6: resolution/maxrate follow the SOURCE bitrate.
+    # A 1080-wide but 0.93Mbps source (j57) carries no 1080p
+    # detail; rendering it at 1080p produced a 1.50GB output
+    # (2.7x source) and the encode/upload time to match. 1080p
+    # only when the crop is wide AND the source really feeds it
+    # (>=2.5Mbps); unknown bitrate keeps the old geometry.
+    src_kbps = probe_source_bitrate_kbps(video, duration)
+    if cw >= 1000 and (src_kbps is None or src_kbps >= 2500):
         W, H = 1080, 1920
     else:
         W, H = 720, 1280
@@ -3600,7 +3954,19 @@ def _render_plan(video, cfg, fallback=None):
     else:
         budget_kbps = 5000
     cap_kbps = 5000 if W >= 1080 else 3500
-    MAXRATE = f"{max(1400, min(cap_kbps, budget_kbps))}k"
+    if src_kbps:
+        # Source-relative cap: re-encoding above ~1.15x the
+        # source bitrate only inflates size/time, never detail.
+        # j57: 930k source -> ~1070k cap (~0.53GB/55min with
+        # audio, was 1.50GB). Floor 600k keeps subtitles/logo
+        # crisp on very low-bitrate sources.
+        src_cap = max(600, int(src_kbps * 1.15))
+        kbps = max(400, min(cap_kbps, budget_kbps, src_cap))
+    else:
+        kbps = max(1400, min(cap_kbps, budget_kbps))
+    MAXRATE = f"{kbps}k"
+    print(f"render plan: {W}x{H} maxrate={MAXRATE} "
+          f"src_kbps={src_kbps} duration={duration}", flush=True)
     base_font = max(14, int(H * float(cfg.get("font_size", 3.2)) / 100))
     colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
     blur = bool(cfg.get("blur_enable", True))
@@ -3617,6 +3983,8 @@ def _render_plan(video, cfg, fallback=None):
             "bw": bw, "bh": bh, "band_cy": band_cy,
             "volume": cfg["volume"], "caption_bg": cfg["caption_bg"],
             "blur_single": blur_single, "blur_double": blur_double,
+            "blur_char_w": cfg.get("blur_char_w"),
+            "src_kbps": src_kbps,
             # Strength scales the radius but must never exceed the
             # chroma limit of the thinnest band (see _blur_radius;
             # strength 70 -> 28 killed job d2489599dd rc=234).
@@ -5446,15 +5814,27 @@ def _clean_segs(segs, fix_timing=False):
     hardsub continued (job 08884cb71b, cue 1746.58-1751.38,
     found 2026-12-23). Draft keeps the cap so cues do not linger
     far into silence."""
+    # Audit fix 3: every drop here is REPORTED (empty-my /
+    # exact-duplicate / overlap-squeezed), never silent.
+    empty = [s for s in segs if not (s.get("my") or "").strip()]
+    if empty:
+        print(f"_clean_segs: empty-my cues reported+dropped "
+              f"x{len(empty)} e.g. "
+              f"{[(round(float(x.get('start', 0)), 1), (x.get('en') or '')[:40]) for x in empty[:3]]}",
+              flush=True)
     segs = [dict(s) for s in segs if (s.get("my") or "").strip()]
     segs.sort(key=lambda s: (s["start"], s["end"]))
-    out, seen = [], set()
+    out, seen, dup = [], set(), 0
     for s in segs:
         key = (round(s["start"], 2), s["my"].strip())
         if key in seen:
+            dup += 1
             continue
         seen.add(key)
         out.append(s)
+    if dup:
+        print(f"_clean_segs: exact-duplicate cues "
+              f"reported+dropped x{dup}", flush=True)
     if fix_timing:
         out = _merge_short_segs(out)
         out = _cap_duration(out)
@@ -5468,6 +5848,14 @@ def _clean_segs(segs, fix_timing=False):
     if fix_timing:
         out = _enforce_min_duration(out)
     out = _cap_overlaps(out)
+    squeezed = [s for s in out
+                if s["end"] <= s["start"] + 0.05]
+    if squeezed:
+        print(f"_clean_segs: overlap-squeezed cues "
+              f"reported+dropped x{len(squeezed)} e.g. "
+              f"{[(round(s['start'], 1), (s.get('en') or s.get('my') or '')[:40]) for s in squeezed[:3]]} "
+              f"— quality gate CPS/flash will block the "
+              f"pattern if it repeats", flush=True)
     return [s for s in out if s["end"] > s["start"] + 0.05]
 
 
@@ -5873,6 +6261,50 @@ class _AlignedResume(Exception):
     pass
 
 
+def _cues_ckpt_obj(cues, duration, sample=False):
+    return {"src_url": SRC_URL, "duration": duration,
+            "sample": bool(sample), "cues": cues,
+            "fp": _ckpt_fp("cues-v2", SRC_URL,
+                           round(float(duration), 2),
+                           bool(sample), cues)}
+
+
+def _aligned_ckpt_obj(segs, duration):
+    return {"src_url": SRC_URL, "duration": duration,
+            "segs": segs,
+            "fp": _ckpt_fp("aligned-v2", SRC_URL,
+                           round(float(duration), 2), segs)}
+
+
+def _draft_ckpt_ok(cand, kind):
+    """Fingerprint + source check for cues/aligned checkpoints
+    (audit fix 2: aligned-segs was keyed by URL only, so a
+    60s-sample / old-settings checkpoint poisoned a full
+    run). Legacy/no-fp checkpoints are ignored + logged."""
+    if not cand:
+        return False
+    if cand.get("src_url") != SRC_URL:
+        print(f"{kind} checkpoint ignored: source mismatch",
+              flush=True)
+        return False
+    if kind == "cues":
+        expect = _ckpt_fp("cues-v2", SRC_URL,
+                          round(float(cand.get("duration") or 0), 2),
+                          bool(cand.get("sample")),
+                          cand.get("cues"))
+        ok = bool(cand.get("cues")) and cand.get("fp") == expect
+    else:
+        expect = _ckpt_fp("aligned-v2", SRC_URL,
+                          round(float(cand.get("duration") or 0), 2),
+                          cand.get("segs"))
+        ok = bool(cand.get("segs")) and cand.get("fp") == expect
+    if not ok:
+        print(f"{kind} checkpoint ignored: fingerprint "
+              f"mismatch/legacy — redoing instead of reusing",
+              flush=True)
+    return ok
+
+
 def main_draft():
     if not SRC_URL or not CHAT_ID:
         print("SRC_URL and CHAT_ID are required", flush=True)
@@ -5889,15 +6321,15 @@ def main_draft():
         ckpt_rel = _ckpt_release()
         if ckpt_rel is not None:
             cand = _ckpt_download(ckpt_rel, "cues.json")
-            if (cand and cand.get("src_url") == SRC_URL
-                    and cand.get("cues")):
+            if _draft_ckpt_ok(cand, "cues"):
                 ckpt = cand
     aligned_ckpt = None
+    aligned_ckpt_dur = None
     if ckpt_rel is not None:
         cand = _ckpt_download(ckpt_rel, "aligned-segs.json")
-        if (cand and cand.get("src_url") == SRC_URL
-                and cand.get("segs")):
+        if _draft_ckpt_ok(cand, "aligned"):
             aligned_ckpt = cand["segs"]
+            aligned_ckpt_dur = cand.get("duration")
             print(f"checkpoint found: {len(aligned_ckpt)} aligned "
                   f"segs — ASR/translation/align skipped",
                   flush=True)
@@ -5920,8 +6352,24 @@ def main_draft():
         fail("ဒေါင်းလုပ်", e)
     duration = 60.0 if cfg.get("sample") else full_dur
     duration = min(duration, full_dur)
-    if ckpt is not None and ckpt.get("duration"):
-        duration = min(float(ckpt["duration"]), full_dur)
+    embedded_cues = None
+    if not resumed and not cfg.get("sample"):
+        embedded_cues = probe_embedded_srt(video, full_dur)
+    # Checkpoint duration must match THIS run (sample vs full):
+    # a 60s sample checkpoint must never shrink/poison a full
+    # film, nor full segs a sample. Mismatch -> discard both,
+    # redo honestly (audit fix 2).
+    for _name, _dur in (("cues", (ckpt or {}).get("duration")),
+                        ("aligned", aligned_ckpt_dur)):
+        if _dur and abs(float(_dur) - duration) > 2:
+            print(f"{_name} checkpoint ignored: duration "
+                  f"{float(_dur):.0f}s != this run "
+                  f"{duration:.0f}s", flush=True)
+            if _name == "cues":
+                ckpt = None
+            else:
+                aligned_ckpt = None
+    resumed = ckpt is not None or aligned_ckpt is not None
     # Per-film hardsub verdict (blur ON/OFF + band) from source
     # frames; stored in job.json/JobFix index so the editor inits
     # blur from it. cfg override unless settings set blur_auto false.
@@ -6022,7 +6470,7 @@ def main_draft():
         # VAD once, early: Groq chunk cuts + final onset
         # snapping both reuse it.
         vad_speech, vad_weak = _vad_speech_intervals(video)
-    if not resumed:
+    if not resumed and not embedded_cues:
         wav = WORK / "audio.wav"
         try:
             vad_wav = WORK / "vad_16k.wav"
@@ -6077,6 +6525,10 @@ def main_draft():
         if resumed:
             cues = ckpt["cues"]
             print(f"checkpoint resume: {len(cues)} cues", flush=True)
+        elif embedded_cues:
+            cues = embedded_cues
+            print(f"embedded SRT cues: {len(cues)} "
+                  f"(ASR/align skipped)", flush=True)
         elif len(ivs) >= 3:
             cues = build_caption_cues(data, ivs)
             print(f"caption cues: {len(cues)} from {len(ivs)} "
@@ -6087,8 +6539,9 @@ def main_draft():
                   f"{len(ivs)})", flush=True)
         if not resumed and ckpt_rel is not None:
             _ckpt_upload(ckpt_rel, "cues.json",
-                         {"src_url": SRC_URL, "duration": duration,
-                          "cues": cues})
+                         _cues_ckpt_obj(
+                             cues, duration,
+                             sample=bool(cfg.get("sample"))))
         # Alignment needs only EN cue text+times, translation only
         # EN text: run the align matrix WHILE translating instead
         # of serially after (was ~19min serial pre-speed).
@@ -6102,7 +6555,7 @@ def main_draft():
                 print("align bg failed:", e, flush=True)
                 align_box["results"] = None
         align_thread = threading.Thread(target=_align_bg, daemon=True)
-        if not os.environ.get("SKIP_ALIGN"):
+        if not os.environ.get("SKIP_ALIGN") and not embedded_cues:
             align_thread.start()
         if (video and pathlib.Path(video).exists()
                 and not os.environ.get("TEXT_TRANSLATE")):
@@ -6127,8 +6580,10 @@ def main_draft():
     if aligned_ckpt is None:
         if align_thread is not None:
             align_thread.join()
-        segs = align_segs_scicom(video, segs,
-                                 matrix_results=align_box.get("results"))
+        if not embedded_cues:
+            segs = align_segs_scicom(
+                video, segs,
+                matrix_results=align_box.get("results"))
         # Split long/merged cues on EVERY draft, aligned or not
         # (idempotent after alignment: already <=7 MY words).
         # fix_timing: merge fragments + readable minimum duration.
@@ -6138,7 +6593,8 @@ def main_draft():
         # music/moaning/song). Falls back to the -40dB silence
         # gate when VAD is unavailable; either way a failure
         # keeps every cue.
-        if video and pathlib.Path(video).exists():
+        if video and pathlib.Path(video).exists() \
+                and not embedded_cues:
             speech, weak = vad_speech, vad_weak
             if not speech:
                 speech, weak = _vad_speech_intervals(video)
@@ -6162,14 +6618,15 @@ def main_draft():
         # off — see _maybe_timing_v3). Runs after align/VAD
         # drop so hallucinated cues stay dropped; text and cue
         # count are preserved or it keeps current timing.
-        if video and pathlib.Path(video).exists():
+        if video and pathlib.Path(video).exists() \
+                and not embedded_cues:
             segs = _maybe_timing_v3(segs, data, video)
         # Checkpoint final segs BEFORE preview/upload: a late
         # failure (preview crash) must resume here, not redo
         # ASR+translation+alignment.
         if ckpt_rel is not None:
             _ckpt_upload(ckpt_rel, "aligned-segs.json",
-                         {"src_url": SRC_URL, "segs": segs})
+                         _aligned_ckpt_obj(segs, duration))
     # Completeness gate (two-stage VAD + clip ASR): block a
     # draft with confirmed missing dialogue BEFORE it is
     # published/exported. Checkpoint above is already saved,
@@ -6196,7 +6653,7 @@ def main_draft():
                 break
             if ckpt_rel is not None:
                 _ckpt_upload(ckpt_rel, "aligned-segs.json",
-                             {"src_url": SRC_URL, "segs": segs})
+                             _aligned_ckpt_obj(segs, duration))
             _missing = _completeness_gate(video, segs, _speech)
         if _missing:
             _lines = "\n".join(
@@ -6227,7 +6684,7 @@ def main_draft():
                  + "\n".join(_q["block"][:8]))
         if _q["fixes"] and ckpt_rel is not None:
             _ckpt_upload(ckpt_rel, "aligned-segs.json",
-                         {"src_url": SRC_URL, "segs": segs})
+                         _aligned_ckpt_obj(segs, duration))
     hardsub_thread.join()
     hardsub = hardsub_box.get("v")
     if cfg.get("blur_auto") is not False:
@@ -6801,23 +7258,45 @@ def build_cut_video(src, kept, out_path):
 def _run_quality_gate(segs, speech=None, weak=None,
                       confirmed_missing=None, allow_shift=True,
                       where=""):
-    """Pre-delivery quality gate (quality_gate.py, 2026-12-25):
-    timing-offset sample, flash, echo/order, watermark,
-    missing. Auto-fixes provable faults, returns (segs, report);
-    report ok=False means BLOCK — caller must not publish/
-    deliver. Fail-open ONLY when the gate itself is unavailable
-    (module missing / SKIP_QUALITY_GATE=1), logged loudly;
-    a gate that ran and found faults always blocks."""
+    """Pre-delivery gate (audit fixes 1/3/4/5/9 wired):
+    best_method.best_gate = timing rules (CPS/flash, ends
+    extended into gaps on draft only) + quality_gate
+    (watermark/echo-with-speech-check/lag-repeat/flash/
+    severe-timing-tail/proofread flags/empty reporting) +
+    lag_windows block (shifted-translation signature the
+    old gate passed). allow_shift=True is the draft path
+    (auto-shift + end-extend + deterministic spelling fix);
+    allow_shift=False is export (edits match exactly:
+    check/flag only, empty-my dropped-but-reported).
+    Returns (segs, report); ok=False = BLOCK. Fail-open ONLY
+    when the gate modules are unavailable / SKIP env, logged
+    loudly; a gate that ran and found faults always blocks."""
     if os.environ.get("SKIP_QUALITY_GATE"):
         print("quality gate SKIPPED by env", flush=True)
         return segs, {"ok": True, "block": [], "warn": ["skipped"],
                       "fixes": [], "stats": {}}
     try:
+        from best_method import best_gate, format_best_report
+        segs, report = best_gate(
+            segs, speech=speech, weak=weak,
+            confirmed_missing=confirmed_missing,
+            allow_shift=allow_shift,
+            fix_timing=allow_shift,
+            empty_block=allow_shift,
+            proofread_fix=allow_shift)
+        print(format_best_report(report, where), flush=True)
+        return segs, report
+    except Exception as e:
+        print("best gate unavailable, falling back to "
+              "quality_gate only (lag/CPS checks reduced):",
+              e, flush=True)
+    try:
         from quality_gate import quality_gate, format_report
         segs, report = quality_gate(
             segs, speech=speech, weak=weak,
             confirmed_missing=confirmed_missing,
-            allow_shift=allow_shift)
+            allow_shift=allow_shift,
+            empty_block=allow_shift)
         print(format_report(report, where), flush=True)
         return segs, report
     except Exception as e:
@@ -7021,7 +7500,12 @@ def main_render():
     # NOTE: do NOT cap duration at last cue end — movies often have
     # an ending scene after the last line (full1208c1 lost its final
     # 12.7s to this cap, found 2026-12-10). Render to full_dur.
-    segs = _clean_segs(_split_long_segs(segs))
+    # Export = the user's edits EXACTLY (audit fix 5): no
+    # render-time re-split. Splitting here re-cut cues at an
+    # English-clause fraction behind the editor's back, so the
+    # export differed from what was approved. Draft still splits
+    # (main_draft); render only cleans hygiene.
+    segs = _clean_segs(segs)
     print(f"render segs cleaned: {len(segs)}", flush=True)
     # CapCut-style cut/speed segments from the editor ticket. Any
     # failure falls back to the uncut render — never lose an export.

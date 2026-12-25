@@ -38,6 +38,29 @@ def _blur_radius(blur_r, crop_h):
 
 
 
+
+def _one_blur_layer(layers):
+    """Collapse blur layers to ONE union layer (audit fix 6, sync
+    with engine._blur_layers): legacy bundles carry up to 8
+    boxblur branches evaluated every frame. Union geometry +
+    merged intervals (gaps <0.35s) = one crop+boxblur+overlay."""
+    if not layers or len(layers) == 1:
+        return layers
+    bx = min(int(l[0]) for l in layers)
+    y = min(int(l[1]) for l in layers)
+    bw = max(int(l[0]) + int(l[2]) for l in layers) - bx
+    h = max(int(l[1]) + int(l[3]) for l in layers) - y
+    ivs = sorted((float(a), float(b)) for l in layers
+                 for a, b in l[4])
+    merged = []
+    for s, e in ivs:
+        if merged and s - merged[-1][1] < 0.35:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([round(s, 3), round(e, 3)])
+    return [[bx, y, bw, h, merged]]
+
+
 def build_cmd(man, source, png_dir, out):
     """ffmpeg command for one part. `source` is a URL (streamed) or a
     local path (fallback download); seek semantics are identical."""
@@ -88,7 +111,7 @@ def build_cmd(man, source, png_dir, out):
     # Old bundles without blur_layers keep the legacy band.
     if plan["blur"]:
         br = plan.get("blur_r") or 10
-        layers = man.get("blur_layers")
+        layers = _one_blur_layer(man.get("blur_layers"))
         if layers is None:
             fc.append(f"{base}split[ba][bb]")
             fc.append(f"[bb]crop={plan['bw']}:{plan['bh']}:"

@@ -48,9 +48,19 @@ checks", never "ကွက်တိကျတယ်". Exact sync still needs the
 forced-align/timing-v3 path + phone verdict.
 
 Pure stdlib. SKIP_QUALITY_GATE=1 disables at the call site.
+
+Audit fixes 2026-12-25 (1-5, 9): empty/invalid cues are
+reported (never silently filtered), echo drops require a
+no-speech witness when one is available, CPS/flash aggregate
+blocks, severe timing tail (>2% of sampled starts >1s off,
+min 3) blocks even when the median looks fine, and Burmese
+proofread flags are reported (deterministic spelling fixes
+live in proofread_my_text; the gate itself only flags, so
+export edits are never rewritten here).
 """
 import re
 import statistics
+import unicodedata
 
 WATERMARK_RE = re.compile(
     r"(subscribe\s+to|my\s+channel|like\s+and\s+share|"
@@ -61,6 +71,107 @@ WATERMARK_RE = re.compile(
 
 _FILLER = {"uh", "um", "ah", "oh", "mm", "hmm", "yeah", "yep",
            "ha", "haha", "ooh", "aah"}
+
+
+# ------------------------------------------------------- proofread
+# Deterministic spelling fixes: ONLY unambiguous misspellings
+# (audit example သေဌေး for သူဌေး). Spoken variants (အကို,
+# ပီးပီ, မသိဖူး) are deliberately NOT rewritten — register is
+# the translator's/user's choice; suspicious register is
+# flagged below instead of silently "corrected".
+_SPELLING_FIXES = [
+    ("သေဌေး", "သူဌေး"),
+    ("ယောက်ကျား", "ယောက်ျား"),
+    ("ယောကျ်ား", "ယောက်ျား"),
+    ("မင်ဂလာ", "မင်္ဂလာ"),
+    ("အဂ်လိပ်", "အင်္ဂလိပ်"),
+    ("သစ်စာ", "သစ္စာ"),
+    ("မေတတာ", "မေတ္တာ"),
+    ("အဓိပယ်", "အဓိပ္ပာယ်"),
+    ("အဓိပါယ်", "အဓိပ္ပာယ်"),
+    ("ခွင့်လွတ်ပါ", "ခွင့်လွှတ်ပါ"),
+    ("ခွင့်လွတ်နော်", "ခွင့်လွှတ်နော်"),
+    ("ဆေးရံုး", "ဆေးရုံ"),
+    ("ဦးလေး", "ဦးလေး"),
+    ("ပိုက်ဆံ့", "ပိုက်ဆံ"),
+    ("ကျေးဇူး်", "ကျေးဇူး"),
+    ("ကလေး်", "ကလေး"),
+]
+_FORMAL_RE = re.compile(
+    r"ဖြစ်ပါတယ်|ဖြစ်ပါသည်|ပါသည်|ကျွန်တော်|ကျွန်မ")
+# Only duplicated tone/asat marks are provably invalid;
+# င့် (ကြောင့်) and ည်း (လည်း) are valid sequences and
+# must NOT flag (first version flagged 423-573 cues/film).
+_INVALID_MY_RE = re.compile(r"့{2,}|း{2,}|်{2,}")
+_LATIN_WORD_RE = re.compile(r"\b[a-z]{3,}\b")
+
+
+def proofread_my_text(text):
+    """Return (fixed_text, flags). Deterministic fixes are
+    unambiguous misspellings + NFC + zero-width removal.
+    Flags are suspicious-but-not-provable issues for a human/
+    second pass: formal written register, invalid Myanmar
+    mark sequences, lowercase Latin remnants (names/Sir are
+    capitalised and stay), tripled words. Never guesses."""
+    t = unicodedata.normalize("NFC", text or "")
+    t = t.replace("\u200b", "").replace("\ufeff", "")
+    flags = []
+    for bad, good in _SPELLING_FIXES:
+        if bad in t:
+            t = t.replace(bad, good)
+            flags.append(f"spelling fixed {bad}->{good}")
+    if _FORMAL_RE.search(t):
+        flags.append("formal written register "
+                     "(ဖြစ်ပါတယ်/ပါသည်/ကျွန်တော်/ကျွန်မ)")
+    if _INVALID_MY_RE.search(t):
+        flags.append("invalid Myanmar mark sequence")
+    latin = _LATIN_WORD_RE.findall(t)
+    if latin:
+        flags.append(f"lowercase Latin remnant {latin[:3]}")
+    words = t.split()
+    if any(words[i] == words[i + 1] == words[i + 2]
+           for i in range(len(words) - 2)):
+        flags.append("tripled word")
+    return t, flags
+
+
+def proofread_segs(segs, fix=False):
+    """(segs, {fixed, flagged, examples}). fix=True applies
+    deterministic spelling fixes (draft path); fix=False only
+    flags (export path — user edits must match exactly)."""
+    out, fixed, flagged, examples = [], 0, 0, []
+    for s in segs:
+        s = dict(s)
+        new, flags = proofread_my_text(s.get("my") or "")
+        real = [f for f in flags
+                if not f.startswith("spelling fixed")]
+        if fix and new != (s.get("my") or ""):
+            s["my"] = new
+            fixed += 1
+        elif not fix and new != (s.get("my") or ""):
+            real.append("known misspelling present "
+                        "(not auto-fixed on export)")
+        if real:
+            flagged += 1
+            if len(examples) < 5:
+                examples.append(
+                    f"[{float(s.get('start', 0)):.1f}s] "
+                    f"{'; '.join(real)}: "
+                    f"{(s.get('my') or '')[:50]!r}")
+        out.append(s)
+    return out, {"fixed": fixed, "flagged": flagged,
+                 "examples": examples}
+
+
+_COMBINING_RE = re.compile(
+    r"[\u102b-\u103e\u1058-\u1059\u1062-\u1064"
+    r"\u1067-\u106d\u1071-\u1074\u1082-\u108d\u109d"
+    r"\u200c\u200d]")
+
+
+def my_char_count(text):
+    """Readable chars: combining marks/spaces add no time."""
+    return len(_COMBINING_RE.sub("", (text or "").replace(" ", "")))
 
 
 def _norm(s):
@@ -148,6 +259,8 @@ def timing_sample(segs, speech=None, asr_words=None,
             sum(1 for o in offs if o > 0.3) / len(offs), 3),
         "severe_early_1s": sum(1 for o in offs if o < -1.0),
         "severe_late_1s": sum(1 for o in offs if o > 1.0),
+        "severe_frac": round(
+            sum(1 for o in offs if abs(o) > 1.0) / len(offs), 3),
     }
 
 
@@ -175,19 +288,55 @@ def uncovered_speech(speech, segs, pad=0.3, minlen=0.8):
 
 def quality_gate(segs, speech=None, weak=None, asr_words=None,
                  confirmed_missing=None, duration=None,
-                 allow_shift=True):
+                 allow_shift=True, empty_block=True,
+                 check_cps_flash=True):
     """Return (segs_out, report). report['ok'] False = BLOCK
     delivery; report['fixes'] lists auto-fixes applied to
-    segs_out; report['block'] / ['warn'] are human lines."""
-    segs = [dict(s) for s in segs
-            if (s.get("my") or "").strip()
-            and float(s.get("end", 0)) > float(s.get("start", 0))]
+    segs_out; report['block'] / ['warn'] are human lines.
+    empty_block=False (export): empty-my cues are dropped but
+    REPORTED, never silently; draft blocks on them because a
+    translated cue losing its Burmese is missing dialogue.
+    check_cps_flash=False when best_gate already ran its
+    timing rules (avoids double flash/CPS blocks)."""
+    fixes, block, warn = [], [], []
+    stats = {"cues_in": len(segs)}
+    kept_in, empty_my, invalid = [], [], []
+    for s in segs:
+        try:
+            st, en_ = float(s.get("start", 0)), float(s.get("end", 0))
+        except (TypeError, ValueError):
+            invalid.append(s)
+            continue
+        if not (s.get("my") or "").strip():
+            empty_my.append(s)
+        elif en_ <= st:
+            invalid.append(s)
+        else:
+            kept_in.append(dict(s))
+    segs = kept_in
+    stats["empty_my"] = len(empty_my)
+    stats["invalid_timing"] = len(invalid)
+    if empty_my:
+        ex = empty_my[0]
+        line = (f"empty Burmese x{len(empty_my)} "
+                f"(first [{float(ex.get('start', 0)):.1f}s] "
+                f"{(ex.get('en') or '')[:50]!r})")
+        if empty_block and any((x.get("en") or "").strip()
+                               for x in empty_my):
+            block.append("missing translation: " + line)
+        else:
+            warn.append(line + " — dropped, reported")
+            fixes.append("empty-my drop reported x"
+                         f"{len(empty_my)}")
+    if invalid:
+        warn.append(f"invalid-timing cues dropped+reported "
+                    f"x{len(invalid)}")
+        fixes.append(f"invalid-timing drop reported "
+                     f"x{len(invalid)}")
     for s in segs:
         s["start"] = float(s["start"])
         s["end"] = float(s["end"])
     segs.sort(key=lambda s: (s["start"], s["end"]))
-    fixes, block, warn = [], [], []
-    stats = {"cues_in": len(segs)}
 
     # --- 1. watermark cues: provable, drop -------------------
     kept, wm_dropped = [], 0
@@ -222,7 +371,7 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
     # Drop a copy only when provable: duplicate within 8s, or
     # the copy is a flash, or it overlaps no weak speech.
     # Real repeated dialogue further apart only warns.
-    drop_idx, echo_warn = set(), 0
+    drop_idx, echo_warn, echo_speech_warn = set(), 0, 0
     for i, s in enumerate(segs):
         if i in drop_idx:
             continue
@@ -242,10 +391,21 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
             gap = t["start"] - s["start"]
             flash = (t["end"] - t["start"] < 0.8
                      or s["end"] - s["start"] < 0.8)
-            no_speech = bool(weak) and _overlap(
-                t["start"], t["end"], weak) <= 0.02
-            if (len(en_i) >= 3 and (gap <= 8.0 or flash)) \
-                    or no_speech:
+            witness = weak or speech
+            no_speech = bool(witness) and _overlap(
+                t["start"], t["end"], witness) <= 0.02
+            # Audit fix 3: a repeat BOTH copies of which sit on
+            # real speech is real repeated dialogue, not an
+            # echo — never drop it (verified deletion of real
+            # repeats). Only a no-speech copy, or (no witness
+            # at all) the old close/flash signature, drops.
+            both_speech = bool(witness) and not no_speech and \
+                _overlap(s["start"], s["end"], witness) > 0.02
+            if both_speech:
+                # Real repeats: warn only, NEVER block.
+                echo_speech_warn += 1
+            elif (len(en_i) >= 3 and (gap <= 8.0 or flash)
+                    and not witness) or no_speech:
                 # keep the longer / speech-overlapping copy
                 victim = j
                 if (s["end"] - s["start"] < t["end"] - t["start"]
@@ -267,6 +427,9 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
                      f"(>30s-apart repeats not auto-dropped)")
     elif echo_warn:
         warn.append(f"possible echo cues x{echo_warn}")
+    if echo_speech_warn:
+        warn.append(f"repeated dialogue on speech "
+                    f"x{echo_speech_warn} (kept)")
 
     # --- 3. lagged-translation signature ---------------------
     # Same Burmese for clearly different English, close in
@@ -290,10 +453,26 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
     elif lag:
         warn.append(f"repeated Burmese/different English x{lag}")
 
-    # --- 4. flash cues ---------------------------------------
-    flash = severe = 0
+    # --- 4. flash / CPS (aggregate; audit fix 5) -----------
+    # Extension into the following gap is a provable fix.
+    # Blocks are aggregate, calibrated on the 3 fixed films
+    # (2026-12-24): isolated 0.8-1.0s contiguous splits and a
+    # lone fast cue are fast dialogue (warn); severe flash
+    # (<0.5s full line) x>=2, flash <0.8s x>=5, CPS>25 x>=2
+    # or any CPS>40 is unreadable pattern -> block. A single
+    # <0.35s full line also blocks (0.06s sentences, 353c).
+    flash = severe = cps_fast = cps_block_n = 0
+    cps_max = 0.0
     for i, s in enumerate(segs):
         dur = s["end"] - s["start"]
+        chars = my_char_count(s.get("my") or "")
+        cps = chars / dur if dur > 0 else 999.0
+        if chars >= 12:
+            cps_max = max(cps_max, cps)
+            if cps > 25:
+                cps_block_n += 1
+            elif cps > 17:
+                cps_fast += 1
         if dur >= 0.8:
             continue
         flash += 1
@@ -305,19 +484,34 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
             s["end"] = round(min(room, s["start"] + 1.2), 3)
             fixes.append(f"flash extend [{s['start']:.1f}s] "
                          f"{dur:.2f}->{s['end']-s['start']:.2f}s")
-        elif dur < 0.35 and words >= 4:
-            # impossible to read (0.06s full sentences in
-            # 353c); 0.4-0.8s contiguous splits are fast
-            # dialogue / split-point issues, warn only
+        elif dur < 0.5 and (words >= 4 or chars >= 12):
             severe += 1
+            if dur < 0.35:
+                stats["flash_extreme"] = \
+                    stats.get("flash_extreme", 0) + 1
     stats["flash"] = flash
     stats["flash_severe_unfixable"] = severe
-    if severe >= 2:
-        block.append(f"severe flash cues x{severe} (<0.35s full "
-                     f"lines, no room to extend — retime needed)")
-    elif flash:
-        warn.append(f"flash cues <0.8s x{flash} "
-                    f"(contiguous splits / short lines)")
+    stats["cps_over_25"] = cps_block_n
+    stats["cps_over_17"] = cps_fast
+    stats["cps_max"] = round(cps_max, 1)
+    if check_cps_flash:
+        if severe >= 2 or stats.get("flash_extreme"):
+            block.append(
+                f"severe flash cues x{severe} (<0.5s full "
+                f"lines, no room to extend — retime needed)")
+        elif flash >= 5:
+            block.append(f"flash cues <0.8s x{flash} "
+                         f"(unreadable pattern)")
+        elif flash:
+            warn.append(f"flash cues <0.8s x{flash} "
+                        f"(contiguous splits / short lines)")
+        if cps_block_n >= 2 or cps_max > 40:
+            block.append(
+                f"unreadable CPS: {cps_block_n} cues >25 cps, "
+                f"max {cps_max:.0f} cps")
+        elif cps_block_n or cps_fast:
+            warn.append(f"fast cues: {cps_block_n} >25 cps, "
+                        f"{cps_fast} >17 cps, max {cps_max:.0f}")
 
     # --- 5. overlaps / order ---------------------------------
     overlaps = 0
@@ -338,6 +532,18 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
                     "witness) — exactness unverified")
     else:
         med, iqr, within = ts["median"], ts["iqr"], ts["within_0_2"]
+        # Audit fix 9: severe tail blocks even when median /
+        # within-0.2 look fine (j57 passed at 81.2% within
+        # while 53/448 starts were >1s off). >2% and >=3.
+        severe_n = ts["severe_early_1s"] + ts["severe_late_1s"]
+        tail_block = severe_n >= 3 and ts["severe_frac"] > 0.02
+        if tail_block and not (abs(med) >= 0.35 and iqr <= 0.35
+                               and allow_shift):
+            block.append(
+                f"severe timing tail: {severe_n}/{ts['n']} "
+                f"starts >1s off ({ts['severe_frac']:.1%}, "
+                f"early {ts['severe_early_1s']}, late "
+                f"{ts['severe_late_1s']}) — retime needed")
         if abs(med) >= 0.35 and iqr <= 0.35 and not allow_shift:
             block.append(
                 f"timing consistent shift {med:+.2f}s "
@@ -360,6 +566,14 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
                     f"{ts2['within_0_2']:.0%} starts within "
                     f"+/-0.2s (n={ts2['n']}) — forced-align "
                     f"retime needed, not exact")
+            if ts2:
+                sn2 = (ts2["severe_early_1s"]
+                       + ts2["severe_late_1s"])
+                if sn2 >= 3 and ts2["severe_frac"] > 0.02:
+                    block.append(
+                        f"severe timing tail after shift: "
+                        f"{sn2}/{ts2['n']} starts >1s off "
+                        f"({ts2['severe_frac']:.1%})")
         elif within < 0.5 or ts["early_0_3"] > 0.25 \
                 or ts["late_0_3"] > 0.25:
             block.append(
@@ -382,7 +596,10 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
         stats["uncovered_flags"] = len(flags)
         stats["uncovered_s"] = round(
             sum(b - a for a, b in flags), 1)
-        if len(flags) >= 25:
+        if len(flags) >= 5:
+            # Warn, not block: at render the user may have
+            # deleted cues on purpose; draft completeness
+            # gate confirms+blocks real missing dialogue.
             warn.append(f"uncovered speech flags x{len(flags)} "
                         f"({stats['uncovered_s']}s) — stage-2 "
                         f"ASR confirm needed")
@@ -396,6 +613,13 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
     if top_n / max(1, len(segs)) > 0.15 and top_dur <= 1.2:
         warn.append(f"templated cue durations: {top_n} cues at "
                     f"exactly {top_dur}s — timing suspect")
+
+    # --- 9. proofread flags (flag only, never rewrite) -----
+    _pr_segs, pr = proofread_segs(segs, fix=False)
+    stats["proofread"] = pr
+    if pr["flagged"]:
+        warn.append(f"proofread flags x{pr['flagged']} cues: "
+                    + " | ".join(pr["examples"][:3]))
 
     stats["cues_out"] = len(segs)
     report = {"ok": not block, "block": block, "warn": warn,
