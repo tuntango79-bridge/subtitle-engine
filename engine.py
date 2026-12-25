@@ -5930,14 +5930,16 @@ def _straggler_due(elapsed, got, nch, redispatched):
     would waste slots duplicating work about to start."""
     if got >= nch:
         return False
+    # tf94test: align 11:09-11:33 (24min) — races came too
+    # late and the 20min timeout then discarded everything.
     if redispatched == 0:
-        return elapsed > 210 or (elapsed > 120 and got * 5 >= nch * 3)
+        return elapsed > 150 or (elapsed > 90 and got * 5 >= nch * 3)
     if redispatched == 1:
-        return elapsed > 330
+        return elapsed > 240
     if redispatched == 2:
-        return elapsed > 450
+        return elapsed > 330
     if redispatched == 3:
-        return elapsed > 570
+        return elapsed > 420
     return False
 
 
@@ -5960,7 +5962,7 @@ def _align_dispatch(chunks):
     return r.status_code in (200, 204)
 
 
-def _align_matrix(video, segs, nch=None, timeout_s=1200):
+def _align_matrix(video, segs, nch=None, timeout_s=540):
     """Align via parallel GitHub runners (scicom-matrix.yml).
 
     In-runner alignment is too slow for every video (first 4 of 12
@@ -6123,8 +6125,24 @@ def _align_matrix(video, segs, nch=None, timeout_s=1200):
                 with ThreadPoolExecutor(max_workers=16) as ex:
                     found = dict(ex.map(_dl, range(nch)))
                 return found
-        print("align matrix timed out", flush=True)
-        return None
+        # Partial beats discarded: cues in missing chunks keep
+        # ASR times (+ wide VAD snap in the gate auto-repair);
+        # returning None here used to trigger a SECOND full
+        # matrix wait in align_segs_scicom, then hours-long
+        # in-runner alignment (tf94test align tail 24min).
+        assets = {a["name"]: a for a in list_assets(rel)}
+        got = sorted(want & set(assets))
+        print(f"align matrix timed out {timeout_s}s — using "
+              f"partial {len(got)}/{nch} chunks", flush=True)
+        if not got:
+            return {}
+        def _dlp(name):
+            i = int(name[len("align_words_"):-len(".json")])
+            dest = WORK / name
+            download_asset(assets[name], dest)
+            return i, json.loads(dest.read_text(encoding="utf-8"))
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            return dict(ex.map(_dlp, got))
     except Exception as e:
         print("align matrix failed:", e, flush=True)
         return None
@@ -6159,9 +6177,23 @@ def align_segs_scicom(video, segs, matrix_results=None):
             os.cpu_count() or 1, len(tasks)))
         # matrix_results: pre-dispatched in parallel with
         # translation (align needs only EN cues, not MY text)
-        results = matrix_results or _align_matrix(video, segs) or {}
+        # matrix_results={} means bg matrix already ran and
+        # produced nothing/partial — do NOT dispatch a second
+        # matrix wait. None = no bg (direct call).
+        results = matrix_results if matrix_results is not None \
+            else (_align_matrix(video, segs) or {})
         if results:
-            print("align: matrix results used", flush=True)
+            print(f"align: matrix results used "
+                  f"({len(results)} chunks)", flush=True)
+        elif not os.environ.get("ALIGN_INRUNNER"):
+            # In-runner Scicom took ~45min/4 chunks measured —
+            # never fall into it silently. ASR times + VAD snap
+            # + gate auto-repair carry the draft; ALIGN_INRUNNER=1
+            # re-enables the old fallback explicitly.
+            print("align: no matrix results — keeping ASR times "
+                  "(in-runner align off, ALIGN_INRUNNER=1 to "
+                  "enable)", flush=True)
+            return segs
         try:
             if results:
                 raise RuntimeError("matrix done")
@@ -6550,10 +6582,11 @@ def main_draft():
             try:
                 en_segs = [{"start": c["start"], "end": c["end"],
                             "en": c["text"]} for c in cues]
-                align_box["results"] = _align_matrix(video, en_segs)
+                align_box["results"] = \
+                    _align_matrix(video, en_segs) or {}
             except Exception as e:
                 print("align bg failed:", e, flush=True)
-                align_box["results"] = None
+                align_box["results"] = {}
         align_thread = threading.Thread(target=_align_bg, daemon=True)
         if not os.environ.get("SKIP_ALIGN") and not embedded_cues:
             align_thread.start()
@@ -7558,6 +7591,26 @@ def main_render():
     segs, _q = _run_quality_gate(
         segs, speech=_q_speech or None, weak=_q_weak or None,
         allow_shift=False, where=f"render {JOB_ID}")
+    if not _q["ok"]:
+        # tf94test export blocked repeatedly on flash/CPS/
+        # timing-tail and needed manual snap+merge. One
+        # mechanical auto-repair + re-gate before failing;
+        # text preserved, logged loudly. Still blocked after
+        # repair = fail as before (lag/missing never repaired
+        # away).
+        try:
+            from best_method import auto_repair
+            _rsegs, _rfix, _rs = auto_repair(
+                segs, speech=_q_speech or None)
+            print(f"export auto-repair: {_rfix}", flush=True)
+            _rsegs, _rq = _run_quality_gate(
+                _rsegs, speech=_q_speech or None,
+                weak=_q_weak or None, allow_shift=False,
+                where=f"render {JOB_ID} after auto-repair")
+            if _rq["ok"]:
+                segs, _q = _rsegs, _rq
+        except Exception as e:
+            print("export auto-repair failed:", e, flush=True)
     if not _q["ok"]:
         telegraph_upsert_status(
             {"title": title, "stage": "verify_failed",

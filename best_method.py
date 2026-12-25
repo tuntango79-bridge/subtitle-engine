@@ -485,6 +485,134 @@ def _consecutive_runs(flagged):
     return runs
 
 
+# ------------------------------------------------------- auto-repair
+# tf94test 2026-12-25: draft gate BLOCKED (severe flash x12,
+# CPS x16 max 208, timing tail 58/349 >1s) and the app stopped;
+# a human recovered it by VAD-snapping 159+149 starts and
+# merging flash/CPS cues 904->868. That repair is mechanical,
+# so it now runs INSIDE the gate (draft path) before blocking:
+# wide VAD snap of isolated starts + flash/CPS merge, looped
+# until stable (snap can create a flash; merge can free an
+# isolated start). Offline on tf94 aligned segs: snap 161,
+# merge 35, gate PASS, severe tail 58->3. Honest limit: snap
+# targets the same VAD onsets the timing sample measures, so
+# within-0.2 after snap is partly self-confirming; the speech
+# onset itself is real audio evidence, phone still decides.
+def vad_snap_wide(segs, speech, window=2.5, onset_offset=0.19):
+    """Snap ISOLATED cue starts (prev cue ended >1s earlier,
+    same isolation as timing_sample) to the nearest speech
+    onset when 0.2<|offset|<=window. Never crosses the
+    previous cue end or the next cue start. Ends unchanged
+    except a 0.3s floor (merge step then fixes readability).
+    Returns (segs, snapped)."""
+    if not speech:
+        return segs, 0
+    onsets = sorted(a + onset_offset for a, _b in speech)
+    import bisect
+    segs = sorted((dict(s) for s in segs),
+                  key=lambda s: float(s["start"]))
+    snapped = 0
+    for i, s in enumerate(segs):
+        s["start"] = float(s["start"]); s["end"] = float(s["end"])
+        prev_end = segs[i - 1]["end"] if i else -99.0
+        if s["start"] - prev_end <= 1.0:
+            continue
+        k = bisect.bisect_left(onsets, s["start"])
+        cands = [onsets[j] for j in (k - 1, k)
+                 if 0 <= j < len(onsets)]
+        if not cands:
+            continue
+        best = min(cands, key=lambda o: abs(o - s["start"]))
+        off = s["start"] - best
+        nxt = (float(segs[i + 1]["start"])
+               if i + 1 < len(segs) else float("inf"))
+        if abs(off) <= 0.2 or abs(off) > window:
+            continue
+        if best < prev_end + 0.02 or best >= nxt - 0.05:
+            continue
+        s["start"] = round(best, 3)
+        if s["end"] < s["start"] + 0.3:
+            s["end"] = round(min(nxt - 0.05, s["start"] + 0.3), 3)
+        snapped += 1
+    return segs, snapped
+
+
+def merge_flash_cps(segs, max_chars=110, max_gap=1.0):
+    """Merge an unreadable cue (flash <0.8s with real text, or
+    CPS>25) with its contiguous neighbour (gap<=1s, next
+    preferred). Text is preserved whole (en+my joined), start
+    = earlier start, end = later end: no dialogue dropped,
+    no start invented. Merged length cap keeps cues readable.
+    Returns (segs, merges)."""
+    segs = sorted((dict(s) for s in segs),
+                  key=lambda s: float(s["start"]))
+    merges = 0
+    changed = True
+    while changed:
+        changed = False
+        for i, s in enumerate(segs):
+            s["start"] = float(s["start"]); s["end"] = float(s["end"])
+            dur = s["end"] - s["start"]
+            # effective duration after the min-gap end cap in
+            # apply_timing_rules (next.start-0.08): a 24.6cps
+            # cue became >25cps only after that cap and blocked
+            # the old tf94 fixed film.
+            if i + 1 < len(segs):
+                dur = min(dur, float(segs[i + 1]["start"])
+                          - MIN_GAP - s["start"])
+            chars = my_char_count(s.get("my") or "")
+            cps = chars / dur if dur > 0 else 999.0
+            if not ((dur < 0.8 and chars >= 8)
+                    or (chars >= 12 and cps > BLOCK_CPS)
+                    or (chars >= 12 and dur < 1.3 and cps > 24.0)):
+                continue
+            j = None
+            if i + 1 < len(segs) and \
+                    float(segs[i + 1]["start"]) - s["end"] <= max_gap:
+                j = i + 1
+            elif i > 0 and s["start"] - float(segs[i - 1]["end"]) \
+                    <= max_gap:
+                j = i - 1
+            if j is None:
+                continue
+            a, b = (s, segs[j]) if j > i else (segs[j], s)
+            if my_char_count((a.get("my") or "")
+                             + (b.get("my") or "")) > max_chars:
+                continue
+            m = dict(a)
+            m["start"] = float(a["start"])
+            m["end"] = max(float(a["end"]), float(b["end"]))
+            m["en"] = ((a.get("en") or "") + " "
+                       + (b.get("en") or "")).strip()
+            m["my"] = ((a.get("my") or "") + " "
+                       + (b.get("my") or "")).strip()
+            segs = segs[:min(i, j)] + [m] + segs[max(i, j) + 1:]
+            merges += 1
+            changed = True
+            break
+    return segs, merges
+
+
+def auto_repair(segs, speech=None, rounds=3):
+    """Snap+merge until stable. Returns (segs, fixes, stats).
+    Draft/export-fallback only — never on source-locked timing
+    (caller checks) and never rewrites text beyond joining."""
+    fixes, tot_snap, tot_merge = [], 0, 0
+    for _ in range(rounds):
+        segs, n = vad_snap_wide(segs, speech)
+        segs, m = merge_flash_cps(segs)
+        tot_snap += n; tot_merge += m
+        if not n and not m:
+            break
+    if tot_snap:
+        fixes.append(f"auto-repair VAD snap isolated starts "
+                     f"x{tot_snap} (window 2.5s)")
+    if tot_merge:
+        fixes.append(f"auto-repair flash/CPS merge x{tot_merge} "
+                     f"(text preserved)")
+    return segs, fixes, {"snap": tot_snap, "merge": tot_merge}
+
+
 # ------------------------------------------------------------- gate
 def best_gate(segs, speech=None, weak=None, confirmed_missing=None,
               allow_shift=True, source_locked=False,
@@ -518,6 +646,10 @@ def best_gate(segs, speech=None, weak=None, confirmed_missing=None,
             stats["proofread_fixed"] = pr["fixed"]
         except Exception as e:
             warn.append(f"proofread fix unavailable: {e}")
+    if fix_timing and not source_locked:
+        segs, _rf, _rs = auto_repair(segs, speech=speech)
+        fixes += _rf
+        stats["auto_repair"] = _rs
     segs, trep = apply_timing_rules(segs, fix_timing=fix_timing)
     fixes += trep["fixes"]
     block += trep["block"]

@@ -352,9 +352,25 @@ def quality_gate(segs, speech=None, weak=None, asr_words=None,
             stripped = re.sub(r"\b\S+\.(mp4|mkv|avi|mov)\b",
                               "", stripped).strip(" .")
             my_wm = bool(re.search(
-                r"subscribe|channel", my, re.I))
-            if my_wm or (len(stripped.split()) <= 2
-                         and len(my.split()) <= 4):
+                r"subscribe|channel", my, re.I)) or \
+                bool(WATERMARK_RE.search(my))
+            # tf94: my itself was the Latin title+"...Mission.mp4"
+            # (long, so the old short-my test kept it and CPS
+            # blocked at 208). Watermark in my + en stripped to
+            # a title = drop regardless of my length.
+            _trailing = re.split(
+                r"\.(?:mp4|mkv|avi|mov)\b", en, flags=re.I)
+            _no_dialogue = len(_trailing) > 1 and \
+                not _trailing[-1].strip(" .")
+            if my_wm and (len(stripped.split()) <= 2
+                          or _no_dialogue):
+                wm_dropped += 1
+                fixes.append(f"watermark drop [{s['start']:.1f}s] "
+                             f"{en[:50]!r}")
+                continue
+            if re.search(r"subscribe|channel", my, re.I) or \
+                    (len(stripped.split()) <= 2
+                     and len(my.split()) <= 4):
                 wm_dropped += 1
                 fixes.append(f"watermark drop [{s['start']:.1f}s] "
                              f"{en[:50]!r}")
