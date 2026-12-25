@@ -498,7 +498,7 @@ def _consecutive_runs(flagged):
 # targets the same VAD onsets the timing sample measures, so
 # within-0.2 after snap is partly self-confirming; the speech
 # onset itself is real audio evidence, phone still decides.
-def vad_snap_wide(segs, speech, window=2.5, onset_offset=0.19):
+def vad_snap_wide(segs, speech, window=2.5, onset_offset=0.29):
     """Snap ISOLATED cue starts (prev cue ended >1s earlier,
     same isolation as timing_sample) to the nearest speech
     onset when 0.2<|offset|<=window. Never crosses the
@@ -507,6 +507,9 @@ def vad_snap_wide(segs, speech, window=2.5, onset_offset=0.19):
     Returns (segs, snapped)."""
     if not speech:
         return segs, 0
+    # speech padded 0.1 by engine: a+0.29 = raw onset + 0.19,
+    # same target as engine._vad_snap_gate (was a+0.19, 0.1 early;
+    # tf94 measurement found both snap modes in one film).
     onsets = sorted(a + onset_offset for a, _b in speech)
     import bisect
     segs = sorted((dict(s) for s in segs),

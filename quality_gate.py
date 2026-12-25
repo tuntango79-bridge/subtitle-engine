@@ -202,11 +202,11 @@ def _overlap(a0, a1, ivs):
 
 
 def timing_sample(segs, speech=None, asr_words=None,
-                  onset_offset=0.19):
+                  onset_offset=0.29):
     """Isolated-cue start offsets vs real speech.
 
     speech: VAD intervals [(s,e)] (padded +0.1 by the engine,
-    onset_offset 0.19 = undo pad + perceptual offset the
+    onset_offset 0.29 = undo 0.1 pad + 0.19 perceptual offset the
     aligner already applies, so a correct cue scores ~0).
     asr_words: [{word,start,end}] — cue en first content word
     matched to the nearest same ASR word within +-4s; offset

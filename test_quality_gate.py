@@ -6,7 +6,8 @@ def seg(s, e, en, my=None):
     return {"start": s, "end": e, "en": en, "my": my or en}
 
 # synthetic: consistent +0.6s late vs VAD onsets -> auto-shift
-speech = [(i * 10.0, i * 10.0 + 2) for i in range(30)]
+# engine speech intervals padded 0.1 (raw onset = i*10)
+speech = [(i * 10.0 - 0.1, i * 10.0 + 2) for i in range(30)]
 segs = [seg(i * 10 + 0.79, i * 10 + 2.5, f"line number {i} here")
         for i in range(30)]
 out, rep = quality_gate(segs, speech=speech)
@@ -45,7 +46,14 @@ for d in ("7h2t", "tuck56", "tf94"):
     _, r1 = quality_gate(orig)
     _, r2 = quality_gate(fixed)
     assert not r1["ok"], (d, r1)
-    assert r2["ok"], (d, r2)
-    print(d, "orig BLOCK", r1["block"], "| fixed PASS",
+    if d == "tf94":
+        # Audit fix 5: tf94 "fixed" still has severe flash +
+        # unreadable CPS cues — now blocks on those only.
+        assert not r2["ok"] and all(
+            ("flash" in b or "CPS" in b) for b in r2["block"]), (d, r2)
+    else:
+        assert r2["ok"], (d, r2)
+    print(d, "orig BLOCK", r1["block"], "| fixed",
+          "PASS" if r2["ok"] else f"BLOCK {r2['block']}",
           r2["warn"])
 print("ALL QUALITY GATE TESTS PASS")

@@ -31,8 +31,9 @@ segs2 = [{"start": 10.0, "end": 10.3, "en": "Flash line here.",
 out, m = merge_flash_cps(copy.deepcopy(segs2))
 assert m == 0 and len(out) == 2
 
-# wide snap: isolated cue 1.5s early -> onset+0.19
-speech = [(11.31, 13.0), (30.0, 32.0)]
+# wide snap: isolated cue 1.5s early -> raw onset+0.19
+# (speech intervals are engine-padded 0.1: raw onset 11.31)
+speech = [(11.21, 13.0), (29.9, 32.0)]
 segs3 = [{"start": 10.0, "end": 12.5, "en": "Early line.", "my": MY},
          {"start": 30.19, "end": 32.0, "en": "On time.", "my": MY}]
 out, n = vad_snap_wide(copy.deepcopy(segs3), speech)
@@ -48,7 +49,7 @@ assert n == 0, out
 # snap never crosses next cue
 segs5 = [{"start": 10.0, "end": 10.4, "en": "Early.", "my": MY},
          {"start": 10.45, "end": 12.0, "en": "Next.", "my": MY}]
-out, n = vad_snap_wide(copy.deepcopy(segs5), [(11.31, 13.0)])
+out, n = vad_snap_wide(copy.deepcopy(segs5), [(11.21, 13.0)])
 assert out[0]["start"] < out[1]["start"], out
 
 # gate end-to-end: tf94 signature (flash x3 + CPS) passes

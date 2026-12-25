@@ -184,7 +184,8 @@ def match_cues(segs, words):
 def retime_v3(segs0, asr, audio, *, drift_anchors=None, bursts=None,
               offset=0.18, band_lead=0.05, isolated_gap=0.4,
               band_cap=None, gate_cap=None, min_dur=0.9,
-              end_pad=0.15, vad_end_pad=0.0, mono_step=0.25):
+              end_pad=0.15, vad_end_pad=0.0, mono_step=0.25,
+              unmatched_offset=0.0, attach_wt=False):
     """Return (segs, rows). segs0: [{start,end,en,my}...] (text kept
     verbatim). audio: float32 16kHz mono np array on the cue timeline.
     band_cap/gate_cap: cap a band-derived start at anchor+cap (the
@@ -214,8 +215,11 @@ def retime_v3(segs0, asr, audio, *, drift_anchors=None, bursts=None,
         if fw is not None and abs(fw["start"] - segs0[i]["start"]) > 1.2:
             fw = None
         if fw is None:
-            start = segs0[i]["start"] + offset
-            method, bo, gate, severe = "unmatched keep+offset", None, False, False
+            # Keep, do NOT add offset: production cues already
+            # carry +0.19 (Scicom/VAD); keep+offset double-shifted
+            # 36.5% of tf94 cues late (measured 2026-12-25).
+            start = segs0[i]["start"] + unmatched_offset
+            method, bo, gate, severe = "unmatched keep", None, False, False
             fwd = nxtd = sil = first = None
         else:
             first = fw["start"]
@@ -260,6 +264,19 @@ def retime_v3(segs0, asr, audio, *, drift_anchors=None, bursts=None,
             segs[i]["start"] = round(segs[i - 1]["start"] + mono_step, 2)
             rows[i]["method"] += "+mono"
             rows[i]["start"] = segs[i]["start"]
+    if attach_wt:
+        # Exact split-part timing for _split_long_segs (Scicom _wt
+        # equivalent): matched Groq word slice + offset.
+        for i, c in enumerate(segs):
+            j = cue_fidx[i]
+            if j is None:
+                continue
+            k = min(len(_toks(c.get("en") or c.get("text"))),
+                    len(words) - j)
+            c["_wt"] = [{"word": words[j + m]["tok"],
+                         "start": round(words[j + m]["start"] + offset, 3),
+                         "end": round(words[j + m]["end"] + offset, 3)}
+                        for m in range(k)]
     for i, c in enumerate(segs):
         nxt = segs[i + 1]["start"] if i + 1 < len(segs) else dur
         last = cue_last[i]["end"] if cue_last[i] else segs0[i]["end"]

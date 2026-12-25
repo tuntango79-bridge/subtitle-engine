@@ -159,7 +159,7 @@ MY: ဒီပွဲက အရမ်း စည်တယ်ကွာ၊ လူတ�
 - Keep ALL names of people AND places in ENGLISH letters, exactly as
   written (Ethan, Mr Grant, Bangkok, Cloud Nine). Never write a name
   or place in Myanmar script.
-- READ THE SCENE: numbered lines are one continuous conversation. Before translating a line, read the lines before and after it and decide what the speaker actually means in that moment. A word with several meanings must take the meaning that fits the scene, never the first dictionary meaning.
+- READ THE SCENE: numbered lines are one continuous conversation. Before translating a line, read the lines before and after it and decide what the speaker actually means in that moment. A word with several meanings must take the meaning that fits the scene, never the first dictionary meaning. Never force or guess one meaning when the scene does not settle it: keep the natural meaning the context supports, and if the English is genuinely ambiguous, keep that ambiguity naturally in Burmese instead of inventing a definite meaning.
 - 'Move!' / 'Come on, move' when people are late or hurrying = မြန်မြန်လုပ် / သွားကြစို့ / လာလာ မြန်မြန် — NEVER ဖယ်စမ်း (that means 'get out of my way'). 'We're late' = နောက်ကျနေပြီ.
 EN: Move, we're late!
 MY: မြန်မြန်လုပ် နောက်ကျနေပြီ
@@ -5742,65 +5742,122 @@ def _gate_autorepair(video, segs, missing, system_text):
     return segs, filled
 
 
-# ------------------------------------------------- timing v3 (opt-in)
-# timing_v3.retime_v3() is wired ONLY behind TIMING_V3=1, default
-# OFF. Its +0.18s offset was measured against faster-whisper
-# base.en first-word bias (phone-approved 60s sample, job
-# 08884cb71b); the production path here anchors on Groq ASR words
-# after Scicom alignment + VAD snap (+0.19), whose bias is
-# UNMEASURED. Enabling TIMING_V3 without first measuring the
-# Groq/Scicom first-word bias on a real film (and setting
-# TIMING_V3_OFFSET to that measurement) can shift every cue by
-# the bias difference. Do not set TIMING_V3 in workflow env
-# until that measurement exists. Lazy import + fail-open: a
-# missing timing_v3.py (older deploy bundle) keeps current
-# timing instead of killing the draft.
-def _maybe_timing_v3(segs, data, video):
-    if os.environ.get("TIMING_V3") != "1":
-        return segs
+# ------------------------------------------------- timing v3
+# Modes (TIMING_V3): unset/off = current Scicom align path.
+# shadow = compute v3 candidate, log TIMING_V3_SHADOW stats,
+#   NEVER change segs (measure Groq bias / align saving safely).
+# replace = v3 instead of Scicom matrix (no align wall); requires
+#   explicit TIMING_V3_OFFSET (0.18 is base.en bias, Groq bias
+#   unmeasured — tf94 2026-12-25: layered v3 at 0.18 NOT proven,
+#   witnesses disagree ~0.3s, unmatched double-shift fixed in
+#   timing_v3). Validation failure falls back to align matrix.
+# 1 = legacy layered after align/VAD, now capped + unmatched-keep.
+# Text/meaning never touched: count + en/my must match verbatim
+# or current timing is kept. Embedded SRT / resumed-no-words:
+# caller skips; replace falls back to align.
+def _timing_v3_candidate(segs, data, video, attach_wt=False):
+    """(new_segs, rows, offset) or (None, reason, None)."""
     words = (data or {}).get("words") or []
     if not words or not segs:
-        print("timing_v3: no ASR words (resumed draft?) — "
-              "keeping current timing", flush=True)
-        return segs
+        return None, "no ASR words", None
+    mode = os.environ.get("TIMING_V3", "")
+    if mode == "replace" and "TIMING_V3_OFFSET" not in os.environ:
+        return None, "replace needs explicit TIMING_V3_OFFSET", None
     try:
         offset = float(os.environ.get("TIMING_V3_OFFSET", "0.18"))
     except ValueError:
-        print("timing_v3: bad TIMING_V3_OFFSET — keeping "
-              "current timing", flush=True)
+        return None, "bad TIMING_V3_OFFSET", None
+    from timing_v3 import load_wav_16k_mono, retime_v3
+    wav = WORK / "vad_16k.wav"
+    if not wav.exists():
+        wav = WORK / "timing_16k.wav"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(video),
+             "-vn", "-ac", "1", "-ar", "16000",
+             "-c:a", "pcm_s16le", str(wav)],
+            check=True, timeout=900)
+    audio = load_wav_16k_mono(str(wav))
+    new, rows = retime_v3(segs, words, audio, offset=offset,
+                          band_cap=0.45, gate_cap=0.45,
+                          min_dur=1.1, vad_end_pad=0.12,
+                          attach_wt=attach_wt)
+    new = _cap_overlaps([s for s in new
+                         if s["end"] > s["start"] + 0.05])
+    if len(new) != len(segs):
+        return None, f"cue count {len(segs)}->{len(new)}", None
+    if any(a.get("en") != b.get("en") or a.get("my") != b.get("my")
+           for a, b in zip(segs, new)):
+        return None, "text changed", None
+    return new, rows, offset
+
+
+def _timing_v3_stats(segs, new, rows):
+    import statistics
+    d = sorted(b["start"] - a["start"] for a, b in zip(segs, new))
+    matched = sum(1 for r in rows if r.get("asr_first") is not None)
+    return {
+        "n": len(segs), "matched": matched,
+        "matched_frac": round(matched / max(1, len(segs)), 3),
+        "gate": sum(1 for r in rows if r.get("gate")),
+        "severe": sum(1 for r in rows if r.get("severe_gate")),
+        "dstart_median": round(statistics.median(d), 3) if d else None,
+        "dstart_p10": round(d[len(d) // 10], 3) if d else None,
+        "dstart_p90": round(d[9 * len(d) // 10], 3) if d else None,
+        "within_0_2": round(sum(1 for x in d if abs(x) <= 0.2)
+                            / max(1, len(d)), 3),
+    }
+
+
+def _maybe_timing_v3(segs, data, video):
+    """Layered/shadow path (after align/VAD). Replace mode is
+    handled pre-align in main_draft and never reaches here."""
+    mode = os.environ.get("TIMING_V3", "")
+    if mode not in ("1", "shadow"):
         return segs
     try:
-        from timing_v3 import load_wav_16k_mono, retime_v3
-        wav = WORK / "vad_16k.wav"
-        if not wav.exists():
-            wav = WORK / "timing_16k.wav"
-            subprocess.run(
-                ["ffmpeg", "-v", "error", "-y", "-i", str(video),
-                 "-vn", "-ac", "1", "-ar", "16000",
-                 "-c:a", "pcm_s16le", str(wav)],
-                check=True, timeout=900)
-        audio = load_wav_16k_mono(str(wav))
-        print(f"timing_v3 ENABLED offset={offset} "
-              f"({'TIMING_V3_OFFSET' if 'TIMING_V3_OFFSET' in os.environ else 'UNMEASURED base.en default — Groq/Scicom bias not measured'})",
-              flush=True)
-        new, rows = retime_v3(segs, words, audio, offset=offset)
-        new = _cap_overlaps([s for s in new
-                             if s["end"] > s["start"] + 0.05])
-        if len(new) != len(segs):
-            print(f"timing_v3: cue count changed "
-                  f"{len(segs)}->{len(new)} — keeping current "
-                  f"timing", flush=True)
+        import time as _time
+        _t0 = _time.time()
+        new, rows, offset = _timing_v3_candidate(segs, data, video)
+        if new is None:
+            print(f"timing_v3 {mode}: skipped ({rows})", flush=True)
             return segs
-        gates = sum(1 for r in rows if r.get("gate"))
-        severe = sum(1 for r in rows if r.get("severe_gate"))
-        print(f"timing_v3: {len(new)} cues retimed, "
-              f"{gates} sanity-gate, {severe} severe-gate "
-              f"(witness check needed)", flush=True)
-        return new
+        stats = _timing_v3_stats(segs, new, rows)
+        stats.update({"mode": mode, "offset": offset,
+                      "compute_s": round(_time.time() - _t0, 1)})
+        print("TIMING_V3_SHADOW " + json.dumps(stats), flush=True)
+        return segs if mode == "shadow" else new
     except Exception as e:
         print("timing_v3 skipped (fail-open):", e, flush=True)
         return segs
 
+
+def _timing_v3_replace(segs, data, video):
+    """Replace-align attempt. Returns retimed segs or None
+    (caller then runs align matrix — never ship unvalidated)."""
+    try:
+        import time as _time
+        _t0 = _time.time()
+        new, rows, offset = _timing_v3_candidate(
+            segs, data, video, attach_wt=True)
+        if new is None:
+            print(f"timing_v3 replace: fallback align ({rows})",
+                  flush=True)
+            return None
+        stats = _timing_v3_stats(segs, new, rows)
+        stats.update({"mode": "replace", "offset": offset,
+                      "compute_s": round(_time.time() - _t0, 1)})
+        print("TIMING_V3_REPLACE " + json.dumps(stats), flush=True)
+        if stats["matched_frac"] < 0.90 or \
+                stats["severe"] > max(2, 0.02 * len(segs)):
+            print("timing_v3 replace: validation failed "
+                  f"(matched {stats['matched_frac']}, severe "
+                  f"{stats['severe']}) — fallback align", flush=True)
+            return None
+        return new
+    except Exception as e:
+        print("timing_v3 replace failed, fallback align:", e,
+              flush=True)
+        return None
 
 def _clean_segs(segs, fix_timing=False):
     """Final cue hygiene: sort by start, drop exact duplicates,
@@ -6301,11 +6358,19 @@ def _cues_ckpt_obj(cues, duration, sample=False):
                            bool(sample), cues)}
 
 
+def _timing_mode_tag():
+    m = os.environ.get("TIMING_V3", "")
+    if m in ("", "shadow"):
+        return "off"
+    return f"{m}:{os.environ.get('TIMING_V3_OFFSET', 'default')}"
+
+
 def _aligned_ckpt_obj(segs, duration):
     return {"src_url": SRC_URL, "duration": duration,
             "segs": segs,
-            "fp": _ckpt_fp("aligned-v2", SRC_URL,
-                           round(float(duration), 2), segs)}
+            "fp": _ckpt_fp("aligned-v3", SRC_URL,
+                           round(float(duration), 2),
+                           _timing_mode_tag(), segs)}
 
 
 def _draft_ckpt_ok(cand, kind):
@@ -6326,9 +6391,9 @@ def _draft_ckpt_ok(cand, kind):
                           cand.get("cues"))
         ok = bool(cand.get("cues")) and cand.get("fp") == expect
     else:
-        expect = _ckpt_fp("aligned-v2", SRC_URL,
+        expect = _ckpt_fp("aligned-v3", SRC_URL,
                           round(float(cand.get("duration") or 0), 2),
-                          cand.get("segs"))
+                          _timing_mode_tag(), cand.get("segs"))
         ok = bool(cand.get("segs")) and cand.get("fp") == expect
     if not ok:
         print(f"{kind} checkpoint ignored: fingerprint "
@@ -6588,8 +6653,14 @@ def main_draft():
                 print("align bg failed:", e, flush=True)
                 align_box["results"] = {}
         align_thread = threading.Thread(target=_align_bg, daemon=True)
-        if not os.environ.get("SKIP_ALIGN") and not embedded_cues:
+        # replace mode: no align matrix dispatch (removes the
+        # ~12min align wall); validation failure in main flow
+        # dispatches it serially as fallback.
+        if not os.environ.get("SKIP_ALIGN") and not embedded_cues \
+                and os.environ.get("TIMING_V3") != "replace":
             align_thread.start()
+        else:
+            align_thread = None
         if (video and pathlib.Path(video).exists()
                 and not os.environ.get("TEXT_TRANSLATE")):
             mys = gemini_translate_video(
@@ -6614,9 +6685,22 @@ def main_draft():
         if align_thread is not None:
             align_thread.join()
         if not embedded_cues:
-            segs = align_segs_scicom(
-                video, segs,
-                matrix_results=align_box.get("results"))
+            _v3 = None
+            if os.environ.get("TIMING_V3") == "replace" and \
+                    video and pathlib.Path(video).exists():
+                PROG.update(71, "အချိန် ညှိနေတယ်")
+                _v3 = _timing_v3_replace(segs, data, video)
+                PROG.update(79, "အချိန် ညှိပြီး")
+            if _v3 is not None:
+                segs = _v3
+            else:
+                # matrix_results=None when replace fell back (no bg
+                # ran) -> dispatch now; {} / results = bg outcome.
+                segs = align_segs_scicom(
+                    video, segs,
+                    matrix_results=(align_box.get("results")
+                                    if align_thread is not None
+                                    else None))
         # Split long/merged cues on EVERY draft, aligned or not
         # (idempotent after alignment: already <=7 MY words).
         # fix_timing: merge fragments + readable minimum duration.
