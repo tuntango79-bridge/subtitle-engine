@@ -6208,6 +6208,26 @@ def main_draft():
                  f"{len(_missing)} ခု တွေ့တယ် — "
                  f"ဒီအတိုင်း export လုပ်ရင် စာတန်းကျန်ခဲ့မယ်\n"
                  + _lines)
+    # Pre-publish quality gate: timing sample vs VAD onsets,
+    # flash/echo/watermark/order. Auto-fix provable faults;
+    # block publish on scatter/severe faults instead of
+    # shipping them to the editor/export (2026-12-24 films).
+    if not cfg.get("sample"):
+        _q_speech = vad_speech
+        _q_weak = vad_weak
+        if not _q_speech and video and \
+                pathlib.Path(video).exists():
+            _q_speech, _q_weak = _vad_speech_intervals(video)
+        segs, _q = _run_quality_gate(
+            segs, speech=_q_speech or None, weak=_q_weak or None,
+            where=f"draft {JOB_ID}")
+        if not _q["ok"]:
+            fail("စာတန်း အရည်အသွေး",
+                 "စစ်ဆေးမှု မအောင်မြင်လို့ မတင်ထားဘူး\n"
+                 + "\n".join(_q["block"][:8]))
+        if _q["fixes"] and ckpt_rel is not None:
+            _ckpt_upload(ckpt_rel, "aligned-segs.json",
+                         {"src_url": SRC_URL, "segs": segs})
     hardsub_thread.join()
     hardsub = hardsub_box.get("v")
     if cfg.get("blur_auto") is not False:
@@ -6778,6 +6798,36 @@ def build_cut_video(src, kept, out_path):
     return out_path
 
 
+def _run_quality_gate(segs, speech=None, weak=None,
+                      confirmed_missing=None, allow_shift=True,
+                      where=""):
+    """Pre-delivery quality gate (quality_gate.py, 2026-12-25):
+    timing-offset sample, flash, echo/order, watermark,
+    missing. Auto-fixes provable faults, returns (segs, report);
+    report ok=False means BLOCK — caller must not publish/
+    deliver. Fail-open ONLY when the gate itself is unavailable
+    (module missing / SKIP_QUALITY_GATE=1), logged loudly;
+    a gate that ran and found faults always blocks."""
+    if os.environ.get("SKIP_QUALITY_GATE"):
+        print("quality gate SKIPPED by env", flush=True)
+        return segs, {"ok": True, "block": [], "warn": ["skipped"],
+                      "fixes": [], "stats": {}}
+    try:
+        from quality_gate import quality_gate, format_report
+        segs, report = quality_gate(
+            segs, speech=speech, weak=weak,
+            confirmed_missing=confirmed_missing,
+            allow_shift=allow_shift)
+        print(format_report(report, where), flush=True)
+        return segs, report
+    except Exception as e:
+        print("quality gate unavailable (fail-open):", e,
+              flush=True)
+        return segs, {"ok": True, "block": [],
+                      "warn": [f"gate unavailable: {e}"],
+                      "fixes": [], "stats": {}}
+
+
 def _run_frame_gate(out, segs, cfg, expected_duration):
     """Post-export frame-verify gate on the FINAL output file
     (frame_verify.py): sampled cue midpoints must show the
@@ -7004,6 +7054,37 @@ def main_render():
             print("cut step failed, rendering uncut:", e, flush=True)
             segs, duration, src_url = orig[0], orig[1], orig[2]
             local_cut = None
+    # Pre-delivery quality gate on the exact export segs.
+    # Audio witness = align_audio.ogg on the job release when
+    # present (VAD timing sample); structural checks always.
+    # No auto-shift on export (edits must match exactly) and
+    # no missing-dialogue block (user may delete cues on
+    # purpose) — timing scatter / severe flash / echo block.
+    _q_speech = _q_weak = None
+    _align_asset = next((a for a in assets
+                         if a["name"] == "align_audio.ogg"), None)
+    if _align_asset is not None and not local_cut:
+        try:
+            _qa = download_asset(_align_asset,
+                                 WORK / "align_audio.ogg")
+            _q_speech, _q_weak = _vad_speech_intervals(_qa)
+        except Exception as e:
+            print("quality gate audio witness skipped:", e,
+                  flush=True)
+    segs, _q = _run_quality_gate(
+        segs, speech=_q_speech or None, weak=_q_weak or None,
+        allow_shift=False, where=f"render {JOB_ID}")
+    if not _q["ok"]:
+        telegraph_upsert_status(
+            {"title": title, "stage": "verify_failed",
+             "pct": 15, "delivered": False,
+             "label": "Subtitle အရည်အသွေး စစ်ဆေးမှု မအောင်မြင်ဘူး",
+             "verify": {"ok": False, "mode": "quality",
+                        "failures": _q["block"][:10],
+                        "at": int(time.time())}})
+        fail("စာတန်း အရည်အသွေး",
+             "Export မလုပ်ခင် စစ်တာ မအောင်မြင်လို့ "
+             "မပို့ထားဘူး\n" + "\n".join(_q["block"][:8]))
     srt_path = WORK / "subtitles.srt"
     srt_path.write_text(build_srt(segs), encoding="utf-8")
     render_cb = lambda f: PROG.update(20 + 70 * f,
