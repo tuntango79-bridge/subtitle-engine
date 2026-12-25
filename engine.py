@@ -3858,8 +3858,11 @@ def _blur_layers(segs, plan, w0, w1):
             wf = (0.45 if line_len <= 10 else 0.65 if line_len <= 16
                   else 0.85 if line_len <= 22 else 0.97)
         max_wf = max(max_wf, min(0.97, max(0.30, wf)))
-        ivs.append((max(0.0, s - w0 - 0.08),
-                    min(w1 - w0, e - w0 + 0.12)))
+        # Hardsub-temporal timing stores the exact English
+        # interval ±1 frame; blur follows THAT, not cue pads.
+        bs = float(seg.get("_blur_start", s - 0.08))
+        be = float(seg.get("_blur_end", e + 0.12))
+        ivs.append((max(0.0, bs - w0), min(w1 - w0, be - w0)))
     if not ivs:
         return []
     y, h = plan["blur_double"] if any_double else plan["blur_single"]
@@ -5859,6 +5862,97 @@ def _timing_v3_replace(segs, data, video):
               flush=True)
         return None
 
+# ------------------------------------------------- timing hierarchy
+# timing_all_angles/REPORT.md hierarchy: source SRT (sync-verified
+# in main_draft) > hardsub temporal intervals > forced alignment
+# (coverage-gated) > VAD witness. Text/meaning never touched.
+# Hardsub path runs by default when hardsub is ON, behind strict
+# sanity (coverage, interval/cue ratio, shift size) with fallback
+# to current timing; TIMING_HIERARCHY=off disables, =shadow logs
+# only. Forced path (Groq words) only with TIMING_HIERARCHY=forced
+# and >=90% coverage — Groq word bias is still unmeasured, and
+# tf94 full-film forced coverage was 47.5% with worse witness
+# stats, so the gate must reject it there (measured 2026-12-25).
+def _hardsub_temporal_intervals(video, hardsub, fps=10):
+    """English caption on/off intervals from band frame analysis
+    at `fps` (frame-accurate to 1/fps). [] on any failure."""
+    try:
+        import numpy as np
+        from timing_hierarchy import band_frame_scores, \
+            hardsub_intervals
+        sw, sh, _dur = ffprobe(video)
+        W = 360
+        H = max(2, int(round(sh * W / max(1, sw) / 2)) * 2)
+        by = float(hardsub.get("blur_y") or 0.68)
+        bh = float(hardsub.get("blur_h") or 0.12)
+        y0, hh = int(by * H), max(4, int(bh * H))
+        vf = (f"fps={fps},scale={W}:{H},crop={W}:{hh}:0:{y0},"
+              "format=gray")
+        proc = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-i", str(video),
+             "-vf", vf, "-f", "rawvideo", "pipe:1"],
+            stdout=subprocess.PIPE)
+        frames, size = [], W * hh
+        while True:
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            frames.append(np.frombuffer(buf, dtype=np.uint8)
+                          .reshape(hh, W))
+        proc.wait(timeout=60)
+        if not frames:
+            return []
+        presence, diffs = band_frame_scores(frames)
+        return hardsub_intervals(presence, diffs, fps)
+    except Exception as e:
+        print("hardsub temporal skipped:", e, flush=True)
+        return []
+
+
+def _maybe_timing_hierarchy(segs, data, video, hardsub, speech,
+                            duration):
+    mode = os.environ.get("TIMING_HIERARCHY", "")
+    if mode == "off" or not segs:
+        return segs
+    try:
+        import statistics as _st
+        from timing_hierarchy import apply_hierarchy
+        ivs = []
+        if hardsub and hardsub.get("blur_enable"):
+            ivs = _hardsub_temporal_intervals(video, hardsub)
+        words = (data or {}).get("words") \
+            if mode == "forced" else None
+        if not ivs and not words:
+            return segs
+        cand, rep = apply_hierarchy(
+            segs, hardsub_ivs=ivs or None, aligned_words=words,
+            speech=speech or None, duration=duration)
+        print("TIMING_HIERARCHY " + json.dumps(
+            {"mode": mode or "default", "source": rep["source"],
+             "steps": rep["steps"]}), flush=True)
+        if mode == "shadow" or rep["source"] in (
+                "vad_witness", "unchanged"):
+            return segs
+        if rep["source"] == "hardsub_temporal":
+            # Sanity: intervals must look like captions for THIS
+            # cue set, not scene motion everywhere.
+            ratio = len(ivs) / max(1, len(segs))
+            shifts = [abs(b["start"] - a["start"])
+                      for a, b in zip(segs, cand)]
+            med_shift = _st.median(shifts) if shifts else 9
+            if not (0.4 <= ratio <= 1.6) or med_shift > 0.6:
+                print(f"timing hierarchy hardsub REJECTED "
+                      f"(ratio {ratio:.2f}, median shift "
+                      f"{med_shift:.2f}s) — keeping current",
+                      flush=True)
+                return segs
+        return cand
+    except Exception as e:
+        print("timing hierarchy skipped (fail-open):", e,
+              flush=True)
+        return segs
+
+
 def _clean_segs(segs, fix_timing=False):
     """Final cue hygiene: sort by start, drop exact duplicates,
     cap overlaps/duration, drop cues squeezed to nothing.
@@ -6567,6 +6661,25 @@ def main_draft():
         # VAD once, early: Groq chunk cuts + final onset
         # snapping both reuse it.
         vad_speech, vad_weak = _vad_speech_intervals(video)
+    if embedded_cues and vad_speech:
+        # Hierarchy top, but only when sync-verified: a wrong-cut
+        # embedded track (drift / no consistent offset) must fall
+        # back to ASR instead of locking bad timing film-wide.
+        try:
+            from timing_hierarchy import verify_source_sync, \
+                shift_cues
+            _dec, _stats = verify_source_sync(
+                embedded_cues,
+                [a + 0.1 for a, _b in vad_speech], full_dur)
+            print("TIMING_HIERARCHY embedded " + json.dumps(
+                {"decision": _dec, **_stats}), flush=True)
+            if _dec == "reject":
+                embedded_cues = None
+            elif _dec == "shift":
+                embedded_cues = shift_cues(
+                    embedded_cues, _stats["shift_by"])
+        except Exception as e:
+            print("embedded sync verify skipped:", e, flush=True)
     if not resumed and not embedded_cues:
         wav = WORK / "audio.wav"
         try:
@@ -6738,6 +6851,15 @@ def main_draft():
         if video and pathlib.Path(video).exists() \
                 and not embedded_cues:
             segs = _maybe_timing_v3(segs, data, video)
+            # Timing hierarchy: hardsub temporal intervals win
+            # over speech-anchored timing when English is burned
+            # in (blur then follows the English interval ±frame).
+            # Hardsub OCR ran in background since download; join
+            # here (publish joins again, no-op).
+            hardsub_thread.join()
+            segs = _maybe_timing_hierarchy(
+                segs, data, video, hardsub_box.get("v"),
+                vad_speech, duration)
         # Checkpoint final segs BEFORE preview/upload: a late
         # failure (preview crash) must resume here, not redo
         # ASR+translation+alignment.
