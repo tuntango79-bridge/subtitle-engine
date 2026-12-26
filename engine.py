@@ -7591,6 +7591,17 @@ def _run_frame_gate(out, segs, cfg, expected_duration):
     return report
 
 
+def _export_seg(s):
+    out = {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)),
+           "en": s.get("en", ""), "my": s.get("my", "")}
+    for k in ("_blur_start", "_blur_end"):
+        try:
+            if s.get(k) is not None:
+                out[k] = float(s[k])
+        except (TypeError, ValueError):
+            pass
+    return out
+
 def main_render():
     if not (TELEGRAPH_TOKEN and EXPORTS_PATH):
         print("TELEGRAPH_TOKEN and EXPORTS_PATH are required in "
@@ -7659,26 +7670,19 @@ def main_render():
     # cue list. Ticket segs / JobFix are fallbacks only.
     for s in load_segs_chunks(entry.get("segs_chunks"),
                               entry.get("segs_n")):
-        segs.append({"start": float(s.get("start", 0)),
-                     "end": float(s.get("end", 0)),
-                     "en": s.get("en", ""), "my": s.get("my", "")})
+        segs.append(_export_seg(s))
     if segs:
         print(f"render segs from export chunks: {len(segs)}",
               flush=True)
     if not segs:
         for s in entry.get("segs") or []:
-            segs.append({"start": float(s.get("start", 0)),
-                         "end": float(s.get("end", 0)),
-                         "en": s.get("en", ""), "my": s.get("my", "")})
+            segs.append(_export_seg(s))
     if not segs:
         # Empty-segs ticket (too big for Telegraph): use the exact
         # JobFix segs shown in the editor. Release job.json is only
         # a last resort below and may hold an older correction.
         for s in load_jobfix_segs(JOB_ID):
-            segs.append({"start": float(s.get("start", 0)),
-                         "end": float(s.get("end", 0)),
-                         "en": s.get("en", ""),
-                         "my": s.get("my", "")})
+            segs.append(_export_seg(s))
         if segs:
             print(f"render segs from JobFix: {len(segs)}",
                   flush=True)
@@ -7727,11 +7731,7 @@ def main_render():
                 cfg = apply_hardsub(cfg, jd.get("hardsub"))
             if not segs and jd.get("segs"):
                 # Last resort only: ticket and JobFix both empty.
-                segs = [{"start": float(s.get("start", 0)),
-                         "end": float(s.get("end", 0)),
-                         "en": s.get("en", ""),
-                         "my": s.get("my", "")}
-                        for s in jd["segs"]]
+                segs = [_export_seg(s) for s in jd["segs"]]
                 print(f"render segs from job.json: {len(segs)}",
                       flush=True)
         except Exception as e:
