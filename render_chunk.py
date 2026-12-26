@@ -44,7 +44,7 @@ def _one_blur_layer(layers):
     with engine._blur_layers): legacy bundles carry up to 8
     boxblur branches evaluated every frame. Union geometry +
     merged intervals (gaps <0.35s) = one crop+boxblur+overlay."""
-    if not layers or len(layers) == 1:
+    if not layers or len(layers) <= 2:
         return layers
     bx = min(int(l[0]) for l in layers)
     y = min(int(l[1]) for l in layers)

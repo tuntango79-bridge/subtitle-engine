@@ -3842,7 +3842,7 @@ def _blur_layers(segs, plan, w0, w1):
         char_w = float(char_w) if char_w else None
     except (TypeError, ValueError):
         char_w = None
-    ivs, any_double, max_wf = [], False, 0.0
+    groups = {False: ([], 0.0), True: ([], 0.0)}
     for seg in segs or []:
         s = float(seg.get("start", 0)); e = float(seg.get("end", s))
         if e <= w0 or s >= w1:
@@ -3850,31 +3850,37 @@ def _blur_layers(segs, plan, w0, w1):
         en = str(seg.get("en") or "")
         est = len(en) if en else int(len(str(seg.get("my") or "")) * 1.6)
         double = est > 24 or "\n" in en
-        any_double = any_double or double
         line_len = min(est, int(est * 0.78) + 2) if double else est
         if char_w:
             wf = line_len * char_w + 0.04  # measured + side pads
         else:
             wf = (0.45 if line_len <= 10 else 0.65 if line_len <= 16
                   else 0.85 if line_len <= 22 else 0.97)
-        max_wf = max(max_wf, min(0.97, max(0.30, wf)))
+        groups[double] = (groups[double][0],
+                          max(groups[double][1],
+                              min(0.97, max(0.30, wf))))
         # Hardsub-temporal timing stores the exact English
         # interval ±1 frame; blur follows THAT, not cue pads.
         bs = float(seg.get("_blur_start", s - 0.08))
         be = float(seg.get("_blur_end", e + 0.12))
-        ivs.append((max(0.0, bs - w0), min(w1 - w0, be - w0)))
-    if not ivs:
-        return []
-    y, h = plan["blur_double"] if any_double else plan["blur_single"]
-    bw = max(2, int(W * max_wf) // 2 * 2)
-    bx = (W - bw) // 2
-    merged = []
-    for s, e in sorted(ivs):
-        if merged and s - merged[-1][1] < 0.35:
-            merged[-1][1] = max(merged[-1][1], e)
-        else:
-            merged.append([round(s, 3), round(e, 3)])
-    return [[bx, y, bw, h, merged]]
+        groups[double][0].append(
+            (max(0.0, bs - w0), min(w1 - w0, be - w0)))
+    layers = []
+    for double in (False, True):
+        ivs, max_wf = groups[double]
+        if not ivs:
+            continue
+        y, h = plan["blur_double"] if double else plan["blur_single"]
+        bw = max(2, int(W * max_wf) // 2 * 2)
+        bx = (W - bw) // 2
+        merged = []
+        for s, e in sorted(ivs):
+            if merged and s - merged[-1][1] < 0.35:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([round(s, 3), round(e, 3)])
+        layers.append([bx, y, bw, h, merged])
+    return layers
 
 
 def _blur_radius(blur_r, crop_h):
