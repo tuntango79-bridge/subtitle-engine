@@ -280,7 +280,7 @@ def poll_jobs():
                 continue
             user = _verify_init_data(e.get("init") or "")
             url = (e.get("url") or "").strip()
-            if not (user and re.match(r"https?://\S+$", url)):
+            if not (user and user.get("id") == OWNER_ID and re.match(r"https?://\S+$", url)):
                 print("job rejected (unverified or bad url)",
                       flush=True)
                 sent_keys.add(_ticket_key(e))  # poison: drop it
@@ -342,7 +342,7 @@ def poll_exports():
                 continue
             # Owner lock: render only the owner's own tickets
             # (an empty chat_id is the owner's browser fallback).
-            if str(e.get("chat_id") or "") not in ("",
+            if (e.get("init") and ((_verify_init_data(e.get("init") or "") or {}).get("id") != OWNER_ID)) or (not e.get("init") and str(e.get("chat_id") or "") !=
                                                    str(OWNER_ID)):
                 sent_keys.add(_ticket_key(e))
                 continue
@@ -357,7 +357,7 @@ def poll_exports():
             code = gh_dispatch(
                 "process.yml",
                 {"job_id": jid,
-                 "chat_id": str(e.get("chat_id") or ""),
+                 "chat_id": str(OWNER_ID),
                  "message_id": "", "src_url": "",
                  "mode": "render",
                  "ticket_ts": str(e.get("ts") or "")})
