@@ -7647,6 +7647,10 @@ def main_render():
     if entry is None:
         print(f"no export ticket for job {JOB_ID}", flush=True)
         sys.exit(2)
+    if entry.get("chat_id") and \
+            str(entry.get("chat_id")) != "6404771660":
+        print("owner lock: export ticket not owner's", flush=True)
+        sys.exit(2)
     global TICKET_TS
     if not TICKET_TS and entry.get("ts"):
         TICKET_TS = str(entry["ts"])
@@ -7980,7 +7984,15 @@ def main_render():
     print("RENDER DONE", video_url, flush=True)
 
 
+OWNER_ID = "6404771660"
+
+
 def main():
+    # Owner lock (2026-12-27): never process or deliver for any
+    # chat but the owner's own account, whatever dispatched us.
+    if CHAT_ID and str(CHAT_ID) != OWNER_ID:
+        print(f"owner lock: refusing chat {CHAT_ID}", flush=True)
+        sys.exit(2)
     if MODE == "render":
         main_render()
     elif MODE == "deliver_test":
