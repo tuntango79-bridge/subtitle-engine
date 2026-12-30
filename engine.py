@@ -7964,8 +7964,19 @@ def main_render():
         if upload_box.get("error"):
             fail("GitHub သို့ တင်", upload_box["error"])
         video_url = upload_box.get("url") or video_url
+    # Watchdog fields (2026-12-30): done_at + preview_expected +
+    # output_size let the watcher rescue a missing preview
+    # without the user chasing it, and only for recent jobs.
+    try:
+        _out_size = pathlib.Path(out).stat().st_size
+    except Exception:
+        _out_size = 0
     fields = {"title": title, "stage": "done", "pct": 100,
               "result": video_url, "delivered": bool(delivered),
+              "done_at": int(time.time()),
+              "output_size": _out_size,
+              "preview_expected": bool(
+                  int(cfg.get("preview_minutes", 5) or 0) > 0),
               "label": "ပြီးပါပြီ ✓", "verify": verify_summary,
               "ticket_snapshot": None,
               **({"done_ticket_ts": TICKET_TS} if TICKET_TS

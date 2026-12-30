@@ -375,6 +375,154 @@ def poll_exports():
     except Exception as e:
         print("exports poll skipped:", e, flush=True)
 
+# ------------------------------------------- watchdog (2026-12-30)
+# Yesterday a render ticket stalled at 10% for ~45 min and nobody
+# restarted it; a second manual ticket then caused a duplicate
+# wait of 84 min. The watcher now rescues, exactly once per
+# ticket, with the SAME ticket_ts so the engine claim/terminal
+# guard makes a double-send impossible:
+#  * stalled run: non-terminal stage, heartbeat 10 min..6 h old,
+#    owner_stage draft/render, ticket known -> redispatch once.
+#  * missing preview: done+delivered, preview expected, no
+#    preview_delivered message_id, finished <6 h ago -> dispatch
+#    preview5.yml (its delivered flag suppresses duplicates).
+# The 6 h window stops ancient jobs from being resurrected.
+WATCHDOG_STALE_S = 600
+WATCHDOG_WINDOW_S = 6 * 3600
+
+
+def _watchdog_action(entry, now=None):
+    """Pure decision: ("redispatch", mode, ticket_ts) |
+    ("preview", job_id, None) | None."""
+    if not isinstance(entry, dict) or not entry.get("id"):
+        return None
+    now = now or time.time()
+    stage = str(entry.get("stage") or "")
+    if stage == "done":
+        if not entry.get("delivered"):
+            return None
+        if entry.get("preview_expected") is False:
+            return None
+        flag = entry.get("preview_delivered") or {}
+        if flag.get("message_id"):
+            return None
+        done_at = float(entry.get("done_at")
+                        or (entry.get("verify") or {}).get("at") or 0)
+        if not done_at or now - done_at < WATCHDOG_STALE_S \
+                or now - done_at > WATCHDOG_WINDOW_S:
+            return None
+        rescue = entry.get("preview_rescue") or {}
+        if int(rescue.get("count") or 0) >= 2:
+            return None
+        if now - float(rescue.get("at") or 0) < 1800:
+            return None
+        return ("preview", str(entry["id"]), None)
+    if stage in ("failed", "verify_failed", "draft"):
+        return None
+    mode = str(entry.get("owner_stage") or "")
+    ticket = str(entry.get("ticket_ts") or "")
+    if mode not in ("draft", "render") or not ticket:
+        return None
+    try:
+        age = now - float(entry.get("heartbeat_at") or 0)
+    except Exception:
+        return None
+    if age < WATCHDOG_STALE_S or age > WATCHDOG_WINDOW_S:
+        return None
+    wd = entry.get("watchdog") or {}
+    if str(wd.get("ticket") or "") == ticket \
+            and int(wd.get("count") or 0) >= 1:
+        return None
+    return ("redispatch", mode, ticket)
+
+
+def _status_mark(job_id, fields):
+    """Merge fields into one status entry, read-merge-retry,
+    never writing a stale snapshot over other jobs."""
+    for attempt in range(3):
+        latest = _read_tg_page(STATUS_PATH)
+        if not isinstance(latest, list):
+            time.sleep(2 + attempt * 3)
+            continue
+        out, found = [], False
+        for e in latest:
+            if isinstance(e, dict) \
+                    and str(e.get("id")) == str(job_id) and not found:
+                e = {**e, **fields}
+                found = True
+            out.append(e)
+        if not found:
+            return False
+        if _write_tg_page(STATUS_PATH, "Subtitle Status", out):
+            return True
+        time.sleep(2 + attempt * 3)
+    return False
+
+
+def _ticket_url(job_id, ticket_ts):
+    """Source URL for a draft ticket from the jobs page."""
+    if not JOBS_PATH:
+        return ""
+    entries = _read_tg_page(JOBS_PATH)
+    for e in entries or []:
+        if isinstance(e, dict) \
+                and str(e.get("job_id") or "") == str(job_id) \
+                and str(e.get("ts") or "") == str(ticket_ts):
+            return (e.get("url") or "").strip()
+    return ""
+
+
+def poll_watchdog():
+    if not (TELEGRAPH_TOKEN and STATUS_PATH):
+        return
+    try:
+        status = _load_status()
+        if not status:
+            return
+        now = time.time()
+        for job_id, entry in status.items():
+            action = _watchdog_action(entry, now)
+            if not action:
+                continue
+            kind, a, ticket = action
+            if kind == "preview":
+                rescue = entry.get("preview_rescue") or {}
+                # Mark BEFORE dispatch: a crash after dispatch
+                # must not re-send every pass. preview5's own
+                # delivered flag is the second lock.
+                if not _status_mark(job_id, {"preview_rescue": {
+                        "count": int(rescue.get("count") or 0) + 1,
+                        "at": int(now)}}):
+                    continue
+                code = gh_dispatch("preview5.yml",
+                                   {"job_id": job_id,
+                                    "force_preview": ""})
+                print(f"watchdog preview rescue {job_id}: "
+                      f"HTTP {code}", flush=True)
+            else:
+                mode = a
+                inputs = {"job_id": job_id,
+                          "chat_id": str(OWNER_ID),
+                          "message_id": "", "src_url": "",
+                          "mode": mode, "ticket_ts": ticket}
+                if mode == "draft":
+                    inputs["src_url"] = _ticket_url(job_id, ticket)
+                    if not inputs["src_url"]:
+                        print(f"watchdog {job_id}: draft ticket "
+                              "url not found, not redispatching",
+                              flush=True)
+                        continue
+                if not _status_mark(job_id, {"watchdog": {
+                        "ticket": ticket, "count": 1,
+                        "at": int(now)}}):
+                    continue
+                code = gh_dispatch("process.yml", inputs)
+                print(f"watchdog redispatch {job_id} {mode} "
+                      f"ticket {ticket}: HTTP {code}", flush=True)
+    except Exception as e:
+        print("watchdog skipped:", e, flush=True)
+
+
 def main():
     processed = 0
     try:
@@ -478,6 +626,7 @@ def main():
         OFF_FILE.write_text(str(offset))
         poll_jobs()
         poll_exports()
+        poll_watchdog()
     finally:
         print(f"processed {processed} job(s); self-chaining…",
               flush=True)
