@@ -7526,7 +7526,7 @@ def _send_preview_file(clip, thumb, caption, secs):
             delays.append(max(0.0, float(x)))
         except Exception:
             pass
-    routes = [("sendDocument", "document"), ("sendVideo", "video")]
+    routes = [("sendVideo", "video"), ("sendDocument", "document")]  # video FIRST; document only if sendVideo fails all retries (2026-12-30 document-preview fault)
     for method, field in routes:
         for attempt in range(len(delays) + 1):
             try:
@@ -7591,9 +7591,12 @@ def prepare_preview_clip(out, cfg):
          "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k",
          "-c:a", "aac", "-b:a", "128k",
          "-movflags", "+faststart", str(clip)], check=True)
+    _cover = WORK / "cover.jpg"
+    _thumb_src = str(_cover) if _cover.exists() and _cover.stat().st_size > 1000 else str(clip)
+    _thumb_ss = [] if _thumb_src == str(_cover) else ["-ss", str(min(10, secs // 2))]
     subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error",
-         "-ss", str(min(10, secs // 2)), "-i", str(clip),
+        ["ffmpeg", "-y", "-loglevel", "error", *_thumb_ss,
+         "-i", _thumb_src,
          "-frames:v", "1", "-vf", "scale=180:320",
          "-q:v", "5", str(thumb)], check=True)
     _stage_log("preview clip prepared")
