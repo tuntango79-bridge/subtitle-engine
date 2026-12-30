@@ -4703,6 +4703,8 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name,
     return bundles
 
 
+MATRIX_FAIL_REASON = [""]
+
 def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                   rel):
     """Render split across GitHub Actions runners (<=60s parts)
@@ -4810,7 +4812,15 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             print("render matrix dispatch:", r.status_code,
                   flush=True)
             if r.status_code not in (200, 204):
-                return None
+                # Dispatch hiccup must never discard parts that
+                # already arrived (2026-12-30: 36/36 arrived, then
+                # 63m local fallback). Retry dispatch in-loop.
+                MATRIX_FAIL_REASON[0] = (
+                    f"dispatch HTTP {r.status_code} attempt {attempt}")
+                _stage_log("MATRIX dispatch failed, retrying "
+                           f"attempt={attempt} pending={sorted(pending)}")
+                time.sleep(20)
+                continue
             want = {f"render_part_{token}_{i}.mp4" for i in pending}
             # Generous but bounded: 60s spans encode in well under
             # a minute, but up to 150 parts queue behind the
@@ -4852,8 +4862,31 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             dl_ex = ThreadPoolExecutor(max_workers=16)
             dl_futs = {}
             def _dl_and_check(i):
-                download_part_fast(found[f"render_part_{token}_{i}.mp4"], local[i])
-                return _check_part(i)
+                # Download/verify failure != bad render. Re-download
+                # the SAME arrived part up to 3x before asking a
+                # runner to re-render it; whole-film local fallback
+                # is last resort only (36/36 arrived 2026-12-30,
+                # then 63m local re-render).
+                asset = found[f"render_part_{token}_{i}.mp4"]
+                last = None
+                for _try in range(3):
+                    try:
+                        download_part_fast(asset, local[i])
+                        if int(asset.get("size") or 0) and \
+                                local[i].stat().st_size != int(asset["size"]):
+                            raise RuntimeError("part size mismatch")
+                        _r = _check_part(i)
+                        if _r is None:
+                            return None
+                        last = f"verify bad try {_try+1}"
+                    except Exception as e:
+                        last = f"download try {_try+1}: {e}"
+                    print(f"part {i} {last}; re-download same part",
+                          flush=True)
+                    time.sleep(5)
+                _stage_log(f"MATRIX part {i} download/verify failed "
+                           f"after 3 tries: {last}")
+                return i
             while time.time() < deadline:
                 time.sleep(5)
                 found = {a["name"]: a for a in list_assets(rel)}
@@ -4894,6 +4927,11 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             if not pending:
                 break
         if pending:
+            MATRIX_FAIL_REASON[0] = (
+                f"parts {sorted(pending)} missing/bad after "
+                "3 attempts + per-part re-downloads")
+            _stage_log("MATRIX FALLBACK LAST RESORT: "
+                       + MATRIX_FAIL_REASON[0])
             print(f"render matrix incomplete: parts "
                   f"{sorted(pending)} missing after retry — "
                   "local fallback (bundles kept for slow runners)",
@@ -4901,13 +4939,29 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             return None
         total = sum(ffprobe(lp, fallback=(plan['W'], plan['H'], w1 - w0))[2] for lp, (w0, w1) in zip(local, parts))
         if abs(total - duration) > 3.0:
+            # Every part already passed span+overlay verify; concat
+            # duration directives place parts at exact offsets.
+            # Container-duration drift must NOT trigger a 63m
+            # whole-film local re-render.
+            _stage_log(f"MATRIX total drift {total:.1f}s vs "
+                       f"{duration:.1f}s — concat with spans anyway")
             print(f"render matrix: total {total:.1f}s != "
-                  f"{duration:.1f}s", flush=True)
-            return None
+                  f"{duration:.1f}s — concat with spans anyway",
+                  flush=True)
         cb(0.95)
         _stage_log("matrix concat start")
-        out = _concat_parts(local, WORK / "output.mp4",
-                            spans=[w1 - w0 for w0, w1 in parts])
+        out = None
+        for _ctry in range(3):
+            try:
+                out = _concat_parts(local, WORK / "output.mp4",
+                                    spans=[w1 - w0 for w0, w1 in parts])
+                break
+            except Exception as _ce:
+                _stage_log(f"MATRIX concat failed try {_ctry+1}: {_ce}")
+                time.sleep(5)
+        if out is None:
+            raise RuntimeError("matrix concat failed 3x with all "
+                               "parts present")
         print(f"render matrix done: {len(parts)} parts, "
               f"{total:.1f}s", flush=True)
         # Success cleanup: token-scoped bundles/parts so the
@@ -4933,8 +4987,25 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         return out
     except Exception as e:
         import traceback
-        print("render matrix failed, local fallback:", e, flush=True)
         traceback.print_exc()
+        # Salvage: if every matrix part is already on disk, concat
+        # them — never re-render the whole film locally because a
+        # post-arrival step hiccuped (2026-12-30 run 52750323128:
+        # 36/36 arrived +509s, local fallback render 63m).
+        try:
+            _pdir = WORK / "render_parts"
+            _local = sorted(_pdir.glob("part*.mp4"))
+            _good = [q for q in _local if q.stat().st_size > 100000]
+            if len(_good) >= 2 and len(_good) == len(_local):
+                _stage_log(f"MATRIX SALVAGE concat {len(_good)} "
+                           f"arrived parts after error: {e}")
+                return _concat_parts(_good, WORK / "output.mp4")
+        except Exception as _se:
+            print("matrix salvage concat failed:", _se, flush=True)
+        MATRIX_FAIL_REASON[0] = f"matrix exception: {e}"
+        _stage_log("MATRIX FALLBACK LAST RESORT: "
+                   + MATRIX_FAIL_REASON[0])
+        print("render matrix failed, local fallback:", e, flush=True)
         return None
 
 
@@ -8289,8 +8360,10 @@ def main_render():
         # Fallback: original single-runner render, source downloaded
         # in full exactly as before the matrix existed.
         print("render: MATRIX FAILED, local single-runner fallback "
-              "(slow tail — see matrix log above)", flush=True)
-        _stage_log("local fallback render start")
+              f"LAST RESORT reason={MATRIX_FAIL_REASON[0] or 'unknown'}",
+              flush=True)
+        _stage_log("local fallback render start LAST RESORT "
+                   f"reason={MATRIX_FAIL_REASON[0] or 'unknown'}")
         PROG.update(25, "Matrix မအောင်လို့ တစ်စက်တည်း ပြန်လုပ်နေတယ်")
         video = local_cut or (WORK / src_asset["name"])
         if not local_cut:
