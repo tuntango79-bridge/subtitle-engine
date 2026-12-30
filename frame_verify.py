@@ -56,6 +56,10 @@ def _clean(segs):
             a, b = float(s["start"]), float(s["end"])
         except Exception:
             continue
+        if s.get("_watermark") or s.get("_dummy") or str(
+                s.get("en") or "").strip().lower().startswith(
+                "cover english subtitle"):
+            continue
         if b > a and str(s.get("my") or s.get("text") or "x").strip():
             out.append({"start": a, "end": b,
                         "my": s.get("my") or s.get("text") or ""})
