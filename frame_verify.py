@@ -240,11 +240,27 @@ def verify_output_frames(video, segs, cfg=None, pngs=None, plan=None,
                 f"png count {len(pngs)} != sampled cues {len(cues)}")
             return report
         with tempfile.TemporaryDirectory() as td:
-            frame_path = pathlib.Path(td) / "frame.png"
-
+            # Parallel frame grabs (8 workers, unique files): serial
+            # grabs were 36 ffmpeg seeks in the delivery tail.
+            from concurrent.futures import ThreadPoolExecutor
+            _grab_ex = ThreadPoolExecutor(max_workers=8)
+            _grab_cache = {}
+            def _grab_one(t):
+                fp = pathlib.Path(td) / f"frame_{t:.3f}.png"
+                _frame(video, t, fp)
+                return Image.open(fp).convert("RGB")
             def grab(t):
-                _frame(video, t, frame_path)
-                return Image.open(frame_path).convert("RGB")
+                if t not in _grab_cache:
+                    _grab_cache[t] = _grab_ex.submit(_grab_one, t)
+                return _grab_cache[t].result()
+            # Pre-submit all cue/gap midpoints so grabs overlap.
+            for _idx, _s in cues:
+                _t = round((_s["start"] + _s["end"]) / 2, 3)
+                if _t not in _grab_cache:
+                    _grab_cache[_t] = _grab_ex.submit(_grab_one, _t)
+            for _t, _p, _n in gap_times(segs):
+                if _t not in _grab_cache:
+                    _grab_cache[_t] = _grab_ex.submit(_grab_one, _t)
 
             for k, (idx, s) in enumerate(cues):
                 lo, hi = s["start"] + 0.15, s["end"] - 0.15

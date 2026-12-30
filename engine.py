@@ -4443,7 +4443,9 @@ def upload_asset(release, path, ctype):
         print("asset delete skipped:", e, flush=True)
     url = release["upload_url"].split("{")[0] + f"?name={path.name}"
     with open(path, "rb") as f:
-        r = requests.post(url, headers=hdr, data=f, timeout=3600)
+        _sz = path.stat().st_size
+        r = requests.post(url, headers=hdr, data=f,
+                          timeout=3600 if _sz > 50_000_000 else 180)
     r.raise_for_status()
     return r.json()["browser_download_url"]
 
@@ -4526,7 +4528,7 @@ def delete_asset(asset_id):
     r.raise_for_status()
 
 
-def download_asset(asset, dest):
+def download_asset(asset, dest, parallel=True):
     """Download a release asset. Large assets (source.mp4 ~1.3GB)
     use 8 parallel Range streams: single-stream GitHub release
     download measured ~1.1MB/s on 2026-12-24 (19.4min for the
@@ -4539,7 +4541,7 @@ def download_asset(asset, dest):
            f"assets/{asset['id']}")
     size = int(asset.get("size") or 0)
     min_par = int(os.environ.get("DL_PARALLEL_MIN", str(8 << 20)))
-    if size >= min_par and not os.environ.get("DL_SINGLE"):
+    if parallel and size >= min_par and not os.environ.get("DL_SINGLE"):
         try:
             nparts = 8 if size >= (64 << 20) else 4
             part = (size + nparts - 1) // nparts
@@ -4785,7 +4787,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             # waiting for all then pulling ~1.5GB serially-ish:
             # the post-render download tail was ~74min with the
             # concat/upload on 2026-12-24.
-            dl_ex = ThreadPoolExecutor(max_workers=16)
+            dl_ex = ThreadPoolExecutor(max_workers=8)
             dl_futs = {}
             while time.time() < deadline:
                 time.sleep(5)
@@ -4795,13 +4797,16 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                     nm = f"render_part_{token}_{i}.mp4"
                     if nm in found and i not in dl_futs:
                         dl_futs[i] = dl_ex.submit(
-                            download_asset, found[nm], local[i])
+                            download_asset, found[nm], local[i],
+                            parallel=False)
                 done_n = len(parts) - len(pending) + len(got)
                 cb(0.05 + 0.8 * done_n / len(parts))
                 print(f"render matrix: {done_n}/{len(parts)} "
                       "parts", flush=True)
                 if got == want:
                     break
+            _stage_log(f"matrix poll done attempt={attempt} "
+                       f"arrived={len(want & set(found))}/{len(want)}")
             arrived = [i for i in sorted(pending)
                        if f"render_part_{token}_{i}.mp4" in found]
             for i in arrived:
@@ -4837,6 +4842,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                     if r is not None:
                         bad.add(r)
             pending = bad
+            _stage_log(f"matrix verify done bad={sorted(bad)}")
             if not pending:
                 break
         if pending:
@@ -4851,6 +4857,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                   f"{duration:.1f}s", flush=True)
             return None
         cb(0.95)
+        _stage_log("matrix concat start")
         out = _concat_parts(local, WORK / "output.mp4",
                             spans=[w1 - w0 for w0, w1 in parts])
         print(f"render matrix done: {len(parts)} parts, "
@@ -4858,15 +4865,21 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         # Success cleanup: token-scoped bundles/parts so the
         # release does not accumulate ~1GB per export. Failure
         # paths above deliberately keep bundles (see retry note).
-        try:
-            _junk = [a["id"] for a in list_assets(rel)
-                     if a["name"].startswith(f"render_bundle_{token}_")
-                     or a["name"].startswith(f"render_part_{token}_")]
-            # Parallel: ~60 serial deletes delayed delivery.
-            with ThreadPoolExecutor(max_workers=8) as _ex:
-                list(_ex.map(delete_asset, _junk))
-        except Exception as e:
-            print("render matrix cleanup skipped:", e, flush=True)
+        def _cleanup_bg():
+            try:
+                _junk = [a["id"] for a in list_assets(rel)
+                         if a["name"].startswith(f"render_bundle_{token}_")
+                         or a["name"].startswith(f"render_part_{token}_")]
+                with ThreadPoolExecutor(max_workers=8) as _ex:
+                    list(_ex.map(delete_asset, _junk))
+                _stage_log(f"matrix cleanup done {_junk.__len__()} assets")
+            except Exception as e:
+                print("render matrix cleanup skipped:", e, flush=True)
+        # Cleanup must never gate delivery (58 deletes sat in the
+        # serial tail; assets also survived next4, so it can fail
+        # slow). Daemon thread runs during frame gate + delivery;
+        # >2h stale sweep is the backstop.
+        threading.Thread(target=_cleanup_bg, daemon=True).start()
         _stage_log("render matrix complete")
         return out
     except Exception as e:
@@ -7265,8 +7278,10 @@ def deliver_video_file(path, cover=None, cover_is_user=False):
                  "caption": "ပြီးပြီ ✓"}
         if thumb is not None:
             vdata["thumbnail"] = f"file:///work/{thumb.name}"
+        _stage_log(f"sendVideo start {path.stat().st_size} bytes")
         r = requests.post(f"{local}/sendVideo", data=vdata,
                           timeout=3600)
+        _stage_log("sendVideo response")
         res = r.json()
         print("local sendVideo ok:", res.get("ok"), flush=True)
         if not res.get("ok"):
@@ -7950,7 +7965,10 @@ def main_render():
     if out is None:
         # Fallback: original single-runner render, source downloaded
         # in full exactly as before the matrix existed.
-        print("render: local single-runner path", flush=True)
+        print("render: MATRIX FAILED, local single-runner fallback "
+              "(slow tail — see matrix log above)", flush=True)
+        _stage_log("local fallback render start")
+        PROG.update(25, "Matrix မအောင်လို့ တစ်စက်တည်း ပြန်လုပ်နေတယ်")
         video = local_cut or (WORK / src_asset["name"])
         if not local_cut:
             try:
