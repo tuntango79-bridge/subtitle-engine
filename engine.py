@@ -834,6 +834,12 @@ def _merge_status(arr, job_id, fields):
             done = True
         else:
             out.append(e)
+    # CONTENT_TOO_BIG guard: keep newest 40 entries (ours first)
+    if len(out) > 40:
+        mine = [e for e in out if isinstance(e, dict)
+                and str(e.get("id")) == str(job_id)]
+        rest = [e for e in out if e not in mine][-39:]
+        out = mine + rest
     if not done:
         entry = {"id": job_id}
         entry.update(fields)
@@ -983,7 +989,8 @@ def telegraph_upsert_status(fields):
         # Every owner status write doubles as the heartbeat, so
         # the heartbeat thread rarely needs its own page write.
         fields = {**fields, "heartbeat_at": time.time()}
-    for attempt in range(5):
+    _max_att = 2 if set(fields) <= {"pct", "label", "phase", "heartbeat_at"} else 5
+    for attempt in range(_max_att):
         try:
             arr = _telegraph_read_strict(STATUS_PATH)
             if arr is None:
@@ -4555,7 +4562,7 @@ def download_asset(asset, dest, parallel=True):
                     return
                 h = dict(hdr, Range=f"bytes={a}-{b}")
                 with requests.get(url, headers=h, stream=True,
-                                  timeout=3600) as r:
+                                  timeout=(10, 60)) as r:
                     if r.status_code != 206:
                         raise RuntimeError(
                             f"range {i}: HTTP {r.status_code}")
@@ -4574,12 +4581,47 @@ def download_asset(asset, dest, parallel=True):
             print(f"parallel download failed ({e}); single-stream",
                   flush=True)
     with requests.get(url, headers=hdr, stream=True,
-                      timeout=3600) as r:
+                      timeout=(10, 60)) as r:
         r.raise_for_status()
         with open(dest, "wb") as f:
             for chunk in r.iter_content(1 << 20):
                 f.write(chunk)
     return dest
+
+
+def download_part_fast(asset, dest):
+    """Matrix part download via public CDN URL with stall watchdog
+    + retries. Tail evidence 2026-12-30: parts landed 12:38Z,
+    output upload started 13:43Z (next7); single-stream API-asset
+    downloads had timeout=3600 (a trickling stream could sit in
+    the tail for an hour). Direct browser_download_url is what
+    sendfile.yml used to fetch+send 503MB in 69s. Size verified;
+    any failure falls back to download_asset."""
+    size = int(asset.get("size") or 0)
+    url = asset.get("browser_download_url") or ""
+    dest = pathlib.Path(dest)
+    if url and size:
+        for attempt in range(3):
+            try:
+                t0 = time.time()
+                with requests.get(url, stream=True,
+                                  timeout=(10, 45)) as r:
+                    r.raise_for_status()
+                    with open(dest, "wb") as f:
+                        for chunk in r.iter_content(1 << 20):
+                            f.write(chunk)
+                if dest.stat().st_size != size:
+                    raise RuntimeError(
+                        f"size {dest.stat().st_size} != {size}")
+                print(f"part download {asset.get('name')} "
+                      f"{size/1e6:.0f}MB in {time.time()-t0:.0f}s",
+                      flush=True)
+                return dest
+            except Exception as e:
+                print(f"part download retry {attempt+1} "
+                      f"{asset.get('name')}: {e}", flush=True)
+    return download_asset(asset, dest, parallel=True)
+
 
 
 
@@ -4787,36 +4829,6 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             # waiting for all then pulling ~1.5GB serially-ish:
             # the post-render download tail was ~74min with the
             # concat/upload on 2026-12-24.
-            dl_ex = ThreadPoolExecutor(max_workers=8)
-            dl_futs = {}
-            while time.time() < deadline:
-                time.sleep(5)
-                found = {a["name"]: a for a in list_assets(rel)}
-                got = want & set(found)
-                for i in sorted(pending):
-                    nm = f"render_part_{token}_{i}.mp4"
-                    if nm in found and i not in dl_futs:
-                        dl_futs[i] = dl_ex.submit(
-                            download_asset, found[nm], local[i],
-                            parallel=False)
-                done_n = len(parts) - len(pending) + len(got)
-                cb(0.05 + 0.8 * done_n / len(parts))
-                print(f"render matrix: {done_n}/{len(parts)} "
-                      "parts", flush=True)
-                if got == want:
-                    break
-            _stage_log(f"matrix poll done attempt={attempt} "
-                       f"arrived={len(want & set(found))}/{len(want)}")
-            arrived = [i for i in sorted(pending)
-                       if f"render_part_{token}_{i}.mp4" in found]
-            for i in arrived:
-                dl_futs[i].result()
-            dl_ex.shutdown()
-            # Verify duration + overlays per part before trusting
-            # the concat: a truncated part or silent overlay-chain
-            # truncation must retry that part, never ship a film
-            # with a missing chunk/subtitles.
-            bad = set(pending) - set(arrived)
             def _check_part(i):
                 w0, w1 = parts[i]
                 lp = local[i]
@@ -4837,10 +4849,46 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                           "missing", flush=True)
                     return i
                 return None
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                for r in ex.map(_check_part, arrived):
-                    if r is not None:
-                        bad.add(r)
+            dl_ex = ThreadPoolExecutor(max_workers=16)
+            dl_futs = {}
+            def _dl_and_check(i):
+                download_part_fast(found[f"render_part_{token}_{i}.mp4"], local[i])
+                return _check_part(i)
+            while time.time() < deadline:
+                time.sleep(5)
+                found = {a["name"]: a for a in list_assets(rel)}
+                got = want & set(found)
+                for i in sorted(pending):
+                    nm = f"render_part_{token}_{i}.mp4"
+                    if nm in found and i not in dl_futs:
+                        dl_futs[i] = dl_ex.submit(_dl_and_check, i)
+                done_n = len(parts) - len(pending) + len(got)
+                cb(0.05 + 0.8 * done_n / len(parts))
+                print(f"render matrix: {done_n}/{len(parts)} "
+                      "parts", flush=True)
+                if got == want:
+                    break
+            _stage_log(f"matrix poll done attempt={attempt} "
+                       f"arrived={len(want & set(found))}/{len(want)}")
+            arrived = [i for i in sorted(pending)
+                       if f"render_part_{token}_{i}.mp4" in found]
+            _check_bad = []
+            for i in arrived:
+                try:
+                    _r = dl_futs[i].result()
+                except Exception as e:
+                    print(f"part {i} download/check failed: {e}",
+                          flush=True)
+                    _r = i
+                if _r is not None:
+                    _check_bad.append(_r)
+            dl_ex.shutdown()
+            _stage_log("matrix download+verify done")
+            # Verify duration + overlays per part before trusting
+            # the concat: a truncated part or silent overlay-chain
+            # truncation must retry that part, never ship a film
+            # with a missing chunk/subtitles.
+            bad = (set(pending) - set(arrived)) | set(_check_bad)
             pending = bad
             _stage_log(f"matrix verify done bad={sorted(bad)}")
             if not pending:
@@ -4880,6 +4928,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         # slow). Daemon thread runs during frame gate + delivery;
         # >2h stale sweep is the backstop.
         threading.Thread(target=_cleanup_bg, daemon=True).start()
+        _stage_log("matrix concat done")
         _stage_log("render matrix complete")
         return out
     except Exception as e:
@@ -7401,12 +7450,12 @@ def _send_preview_file(clip, thumb, caption, secs):
     sendDocument with backoff. Returns (ok, via, message_id)."""
     delays = []
     for x in os.environ.get("PREVIEW_RETRY_DELAYS",
-                            "20,60,180").split(","):
+                            "5,15,45").split(","):
         try:
             delays.append(max(0.0, float(x)))
         except Exception:
             pass
-    routes = [("sendVideo", "video"), ("sendDocument", "document")]
+    routes = [("sendDocument", "document"), ("sendVideo", "video")]
     for method, field in routes:
         for attempt in range(len(delays) + 1):
             try:
