@@ -1,0 +1,28 @@
+name: upload-test
+on:
+  workflow_dispatch:
+    inputs:
+      test_mb:
+        description: "test file size MB"
+        default: "60"
+      connections:
+        description: "parallel connections"
+        default: "8"
+jobs:
+  upload-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install telethon==1.46.0
+      - name: serial vs parallel chunk upload (upload-only, no message)
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TEST_MB: ${{ inputs.test_mb }}
+          CONNECTIONS: ${{ inputs.connections }}
+        run: python3 upload_test.py
