@@ -161,6 +161,13 @@ def _dispatch_blocked(status, job_id, mode, ticket_ts, now=None):
     if ts and mode == "render" and entry.get("stage") == "done" \
             and str(entry.get("done_ticket_ts") or "") == ts:
         return "export ticket already done"
+    if ts and mode == "render" and entry.get("stage") == "done" \
+            and entry.get("delivered"):
+        try:
+            if int(ts) <= int(float(entry.get("done_at") or 0)) * 1000:
+                return "job already done+delivered"
+        except Exception:
+            pass
     if ts and mode == "draft" \
             and entry.get("stage") in ("draft", "done") \
             and str(entry.get("draft_ticket_ts") or "") == ts:
@@ -255,6 +262,29 @@ def _verify_init_data(init_data):
         return None
 
 
+def _mark_dispatching(path, title, key):
+    """Write dispatching_at for one ticket BEFORE dispatching it,
+    verified by readback. Returns False when the mark could not
+    be verified — caller must not dispatch (duplicate risk)."""
+    for attempt in range(3):
+        latest = _read_tg_page(path)
+        if not isinstance(latest, list):
+            time.sleep(2 + attempt * 3); continue
+        now = time.time()
+        out = [{**e, "dispatching_at": now}
+               if isinstance(e, dict) and _ticket_key(e) == key
+               else e for e in latest]
+        if not _write_tg_page(path, title, out):
+            time.sleep(2 + attempt * 3); continue
+        check = _read_tg_page(path)
+        if isinstance(check, list) and any(
+                isinstance(e, dict) and _ticket_key(e) == key
+                and e.get("dispatching_at") for e in check):
+            return True
+        time.sleep(1 + attempt * 2)
+    return False
+
+
 def poll_jobs():
     """Dispatch a draft job for every unsent job request the Mini
     App wrote to the JOBS_PATH Telegraph page (his 2026-12-02 ask:
@@ -278,6 +308,15 @@ def poll_jobs():
         for e in entries:
             if not (isinstance(e, dict) and not e.get("sent")):
                 continue
+            # A previous pass marked this ticket dispatching and
+            # may have dispatched it before its sent write-back
+            # landed (2026-12-30: two process runs 81s apart).
+            # Never dispatch again while that mark is fresh.
+            try:
+                if time.time() - float(e.get("dispatching_at") or 0) < 7200:
+                    continue
+            except Exception:
+                pass
             user = _verify_init_data(e.get("init") or "")
             url = (e.get("url") or "").strip()
             if not (user and user.get("id") == OWNER_ID and re.match(r"https?://\S+$", url)):
@@ -297,6 +336,12 @@ def poll_jobs():
                 continue
             print("job from user:", user.get("id"),
                   user.get("username"), url[:60], flush=True)
+            if not _mark_dispatching(JOBS_PATH,
+                                     "Subtitle-Jobs-12-02",
+                                     _ticket_key(e)):
+                print(f"job {jid} dispatching mark failed; "
+                      "skipping dispatch", flush=True)
+                continue
             code = gh_dispatch(
                 "process.yml",
                 {"src_url": url, "chat_id": str(user.get("id")),
@@ -340,6 +385,15 @@ def poll_exports():
         for e in entries:
             if not (isinstance(e, dict) and not e.get("sent")):
                 continue
+            # A previous pass marked this ticket dispatching and
+            # may have dispatched it before its sent write-back
+            # landed (2026-12-30: two process runs 81s apart).
+            # Never dispatch again while that mark is fresh.
+            try:
+                if time.time() - float(e.get("dispatching_at") or 0) < 7200:
+                    continue
+            except Exception:
+                pass
             # Owner lock: render only the owner's own tickets
             # (an empty chat_id is the owner's browser fallback).
             if (e.get("init") and ((_verify_init_data(e.get("init") or "") or {}).get("id") != OWNER_ID)) or (not e.get("init") and str(e.get("chat_id") or "") !=
@@ -353,6 +407,12 @@ def poll_exports():
                 print(f"export {jid} dispatch suppressed: "
                       f"{blocked}", flush=True)
                 sent_keys.add(_ticket_key(e))
+                continue
+            if not _mark_dispatching(EXPORTS_PATH,
+                                     "Subtitle-Exports-12-01",
+                                     _ticket_key(e)):
+                print(f"export {jid} dispatching mark failed; "
+                      "skipping dispatch", flush=True)
                 continue
             code = gh_dispatch(
                 "process.yml",

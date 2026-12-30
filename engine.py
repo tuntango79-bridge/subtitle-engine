@@ -96,7 +96,7 @@ PAUSE_SPLIT = 0.8  # was 0.45: split cues into unreadable fragments
 WORK = pathlib.Path("job")
 WORK.mkdir(exist_ok=True)
 
-SYSTEM6 = r'''You are a professional English-to-Burmese subtitle translator. Translate the MEANING, not the words. Use real everyday SPOKEN Burmese (စကားပြော) — like friends actually talking to each other — NOT written/formal style (စာနဲ့ရေးတဲ့ မြန်မာ) and never stiff, AI-sounding phrasing. Use natural spoken particles where they fit (လေ, ပဲ, ကွာ, ရော, ဗျာ, နော်) and natural spoken sentence endings (တာ, တယ်, ပြီ, ဦးမယ် and similar, as people really say them). AVOID formal written markers: do not overuse ဆိုတာ, never use ဖြစ်ပါတယ် / ပါသည်, and avoid stiff full-sentence structures — sentence fragments are fine when that is how people actually talk. Drop or soften formal pronouns (ကျွန်တော် / ကျွန်မ) unless the speaker's tone clearly needs them. Match the speaker's emotion and register — casual, joking, angry, sad — not one flat polite tone. Convert English slang and idioms into the equivalent natural Burmese expression with the same feeling; NEVER translate slang word-for-word literally. Keep every subtitle line SHORT — one breath, easy to read at a glance. Apply the glossary names EXACTLY as given. Examples of the tone you must match:
+SYSTEM6 = r'''You are a professional English-to-Burmese subtitle translator. Translate the MEANING, not the words. Use real everyday SPOKEN Burmese (စကားပြော) — like friends actually talking to each other — NOT written/formal style (စာနဲ့ရေးတဲ့ မြန်မာ) and never stiff, AI-sounding phrasing. Use natural spoken particles where they fit (လေ, ပဲ, ကွာ, ရော, ဗျာ, နော်) and natural spoken sentence endings (တာ, တယ်, ပြီ, ဦးမယ် and similar, as people really say them). AVOID formal written markers: do not overuse ဆိုတာ, never use ဖြစ်ပါတယ် / ပါသည်, and avoid stiff full-sentence structures — sentence fragments are fine when that is how people actually talk. Self-pronoun by scene, never ငါ everywhere: ငါ only with close people (lover/friend/family), casual or angry speech; ကျနော် when polite, to a stranger/boss/elder, or asking a favour (female: ကျွန်မ likewise). Same speaker to same person keeps the same self-form unless the scene changes. Match the speaker's emotion and register — casual, joking, angry, sad — not one flat polite tone. Convert English slang and idioms into the equivalent natural Burmese expression with the same feeling; NEVER translate slang word-for-word literally. Keep every subtitle line SHORT — one breath, easy to read at a glance. Apply the glossary names EXACTLY as given. Examples of the tone you must match:
 EN: That party was lit, we had a blast last night.
 MY: ပါတီက အရမ်း မိုက်တာလေ၊ မနေ့ညက ပျော်လိုက်ရတာ ဆိုတာ
 EN: He's been ghosting me for a week, no cap.
@@ -774,6 +774,11 @@ def _heartbeat_fresh(entry, now=None):
         return False
 
 
+_STAGE_T0 = time.time()
+def _stage_log(name):
+    print(f"[stage +{time.time()-_STAGE_T0:.0f}s] {name}", flush=True)
+
+
 def _claim_decision(entry, mode, run_id, ticket_ts, now=None):
     """Pure claim logic. Returns (decision, reason):
     proceed | duplicate (same ticket already terminal) |
@@ -785,6 +790,17 @@ def _claim_decision(entry, mode, run_id, ticket_ts, now=None):
         if mode == "render" and entry.get("stage") == "done" \
                 and str(entry.get("done_ticket_ts") or "") == ts:
             return "duplicate", "this export ticket already done"
+        if mode == "render" and entry.get("stage") == "done" \
+                and entry.get("delivered"):
+            # done_ticket_ts can be lost in a status upsert race
+            # (2026-12-30 duplicate export). A delivered done job
+            # never re-renders for a ticket queued before done_at;
+            # only a genuinely newer ticket (re-export) proceeds.
+            try:
+                if int(ts) <= int(float(entry.get("done_at") or 0)) * 1000:
+                    return "duplicate", "job already done+delivered"
+            except Exception:
+                pass
         if mode == "draft" and entry.get("stage") in ("draft", "done") \
                 and str(entry.get("draft_ticket_ts") or "") == ts:
             return "duplicate", "this draft ticket already done"
@@ -2633,6 +2649,7 @@ not spoil the secret with true-identity address before the reveal
 TO THAT SPEAKER. After the speaker learns, switch and keep the
 new form consistently. Speakers who know and speakers who don't
 may correctly use different forms for the same listener.
+Self-pronoun from the scene: ငါ only close/casual/angry; ကျနော် polite/stranger/boss/asking a favour (female ကျွန်မ likewise) — never ငါ everywhere.
 If you cannot tell speaker/listener from the clip, drop the
 pronoun entirely — do not guess နင်. CONSISTENCY: the same
 speaker addressing the same person keeps the SAME address form
@@ -4842,13 +4859,15 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         # release does not accumulate ~1GB per export. Failure
         # paths above deliberately keep bundles (see retry note).
         try:
-            for a in list_assets(rel):
-                if (a["name"].startswith(f"render_bundle_{token}_")
-                        or a["name"].startswith(
-                            f"render_part_{token}_")):
-                    delete_asset(a["id"])
+            _junk = [a["id"] for a in list_assets(rel)
+                     if a["name"].startswith(f"render_bundle_{token}_")
+                     or a["name"].startswith(f"render_part_{token}_")]
+            # Parallel: ~60 serial deletes delayed delivery.
+            with ThreadPoolExecutor(max_workers=8) as _ex:
+                list(_ex.map(delete_asset, _junk))
         except Exception as e:
             print("render matrix cleanup skipped:", e, flush=True)
+        _stage_log("render matrix complete")
         return out
     except Exception as e:
         import traceback
@@ -7102,6 +7121,44 @@ def prepare_cover(entry, out_video, duration):
     return None, False
 
 
+_TGAPI_PREWARM = {}
+class _Prewarmed(Exception):
+    pass
+def _prewarm_tgapi(work_dir):
+    """Pull+start the local Bot API container in the background
+    while rendering runs, so delivery does not pay docker pull
+    serially in the tail. Cloud logOut still happens only inside
+    deliver_video_file, right before send."""
+    def _run():
+        try:
+            if not (os.environ.get("TG_API_ID")
+                    and os.environ.get("TG_API_HASH")):
+                return
+            subprocess.run(["docker", "rm", "-f", "tgapi"],
+                           capture_output=True)
+            subprocess.run(
+                ["docker", "run", "-d", "--name", "tgapi",
+                 "-p", "8081:8081", "-v", f"{work_dir}:/work",
+                 "-e", f"TELEGRAM_API_ID={os.environ['TG_API_ID']}",
+                 "-e", f"TELEGRAM_API_HASH={os.environ['TG_API_HASH']}",
+                 "-e", "TELEGRAM_LOCAL=1",
+                 "aiogram/telegram-bot-api:latest"],
+                check=True, capture_output=True, text=True)
+            for _ in range(60):
+                try:
+                    requests.get("http://127.0.0.1:8081/", timeout=5)
+                    break
+                except Exception:
+                    time.sleep(2)
+            _TGAPI_PREWARM["ready"] = True
+            _stage_log("tgapi prewarm ready")
+        except Exception as ex:
+            print("tgapi prewarm failed (delivery will start it):",
+                  ex, flush=True)
+    _TGAPI_PREWARM["thread"] = threading.Thread(target=_run, daemon=True)
+    _TGAPI_PREWARM["thread"].start()
+
+
 def deliver_video_file(path, cover=None, cover_is_user=False):
     """Send a finished video to CHAT_ID as ONE Telegram file through
     a LOCAL Bot API server (2 GB limit) instead of the cloud Bot API
@@ -7146,9 +7203,19 @@ def deliver_video_file(path, cover=None, cover_is_user=False):
     started = False
     logged_out = False
     try:
-        subprocess.run(["docker", "rm", "-f", "tgapi"],
-                       capture_output=True)
-        subprocess.run(
+        _pw = _TGAPI_PREWARM.get("thread")
+        if _pw and _pw.is_alive() and not _TGAPI_PREWARM.get("skip_run"):
+            _pw.join(timeout=180)  # prewarm overlaps render; usually done
+        if _TGAPI_PREWARM.get("skip_run"):
+            started = True
+        elif _TGAPI_PREWARM.get("ready"):
+            print("local delivery: using prewarmed tgapi", flush=True)
+            started = True
+            raise _Prewarmed()
+        if not _TGAPI_PREWARM.get("skip_run"):
+            subprocess.run(["docker", "rm", "-f", "tgapi"],
+                           capture_output=True)
+            subprocess.run(
             ["docker", "run", "-d", "--name", "tgapi",
              "-p", "8081:8081",
              "-v", f"{path.parent}:/work",
@@ -7246,6 +7313,14 @@ def deliver_video_file(path, cover=None, cover_is_user=False):
             except Exception as e:
                 print("cover photo failed:", e, flush=True)
         return bool(res.get("ok"))
+    except _Prewarmed:
+        # Container already up from prewarm; jump to logOut/send
+        # by re-entering with prewarm flag cleared and started set
+        # via a second pass that skips docker run.
+        _TGAPI_PREWARM["ready"] = False
+        _TGAPI_PREWARM["skip_run"] = True
+        return deliver_video_file(path, cover=cover,
+                                  cover_is_user=cover_is_user)
     except Exception as e:
         print("local delivery error:", e, flush=True)
         return False
@@ -7334,7 +7409,41 @@ def _send_preview_file(clip, thumb, caption, secs):
     return False, None, None
 
 
-def send_preview_clip(out, cfg):
+def prepare_preview_clip(out, cfg):
+    """Encode preview clip+thumb only (no send). Run in a thread
+    during frame-gate/delivery so its encode overlaps the tail;
+    send_prepared_preview() sends it after full delivery."""
+    try:
+        mins = int(cfg.get("preview_minutes", 5) or 0)
+    except Exception:
+        mins = 5
+    if mins <= 0:
+        return None
+    secs = mins * 60
+    clip = WORK / "preview_clip.mp4"
+    thumb = WORK / "preview_thumb.jpg"
+    kbps = max(400, min(3000, int(45000 * 8 / secs) - 128))
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out),
+         "-t", str(secs),
+         "-vf", "scale=720:1280:force_original_aspect_ratio=decrease"
+                ":flags=lanczos,"
+                "pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+         "-profile:v", "high", "-level", "4.1",
+         "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k",
+         "-c:a", "aac", "-b:a", "128k",
+         "-movflags", "+faststart", str(clip)], check=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error",
+         "-ss", str(min(10, secs // 2)), "-i", str(clip),
+         "-frames:v", "1", "-vf", "scale=180:320",
+         "-q:v", "5", str(thumb)], check=True)
+    _stage_log("preview clip prepared")
+    return clip, thumb, secs, mins
+
+
+def send_preview_clip(out, cfg, prepared=None):
     """After export delivery: cut first preview_minutes (0=off) from
     the finished output, 720x1280 HD + thumbnail, send to chat with
     retry + delivered flag. Non-fatal: any failure is logged,
@@ -7352,30 +7461,13 @@ def send_preview_clip(out, cfg):
               "skipping", flush=True)
         return True
     try:
-        secs = mins * 60
-        clip = WORK / "preview_clip.mp4"
-        thumb = WORK / "preview_thumb.jpg"
-        # keep under cloud Bot API 50MB for any chosen length, but at
-        # full 720x1280 HD — the old 480x854/crf28 clip looked blurry
-        # even when the finished film was clear.
-        kbps = max(400, min(3000, int(45000 * 8 / secs) - 128))
-        subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out),
-             "-t", str(secs),
-             "-vf", "scale=720:1280:force_original_aspect_ratio=decrease"
-                    ":flags=lanczos,"
-                    "pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-             "-profile:v", "high", "-level", "4.1",
-             "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k",
-             "-c:a", "aac", "-b:a", "128k",
-             "-movflags", "+faststart", str(clip)],
-            check=True)
-        subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error",
-             "-ss", str(min(10, secs // 2)), "-i", str(clip),
-             "-frames:v", "1", "-vf", "scale=180:320",
-             "-q:v", "5", str(thumb)], check=True)
+        if prepared:
+            clip, thumb, secs, mins = prepared
+        else:
+            _p = prepare_preview_clip(out, cfg)
+            if not _p:
+                return False
+            clip, thumb, secs, mins = _p
         ok, via, mid = _send_preview_file(
             clip, thumb, f"Preview {mins} မိနစ် ✓", secs)
         if ok:
@@ -7708,6 +7800,16 @@ def main_render():
         assets = list_assets(rel)
     except Exception as e:
         fail("GitHub release", e)
+    # Done-marker: a previous run that delivered this exact ticket
+    # uploaded done_<ticket_ts>.json. Status entry can be lost in
+    # an upsert race (2026-12-30 duplicate), the release asset
+    # cannot — never re-export a delivered ticket.
+    if TICKET_TS and any(a["name"] == f"done_{TICKET_TS}.json"
+                         for a in assets):
+        print(f"duplicate suppressed: done marker for ticket "
+              f"{TICKET_TS} already in release", flush=True)
+        return
+    _prewarm_tgapi(str(pathlib.Path(WORK).resolve()))
     src_asset = next((a for a in assets
                       if a["name"] == "source.mp4"), None) or next(
         (a for a in assets if a["name"].startswith("source")
@@ -7878,7 +7980,18 @@ def main_render():
             expected_dur = min(duration, ffprobe(src_url, fallback=(KNOWN_MEDIA.get("width"), KNOWN_MEDIA.get("height"), duration))[2])
         except Exception:
             pass
+    _stage_log("render done, frame gate + preview prep overlap")
+    _prep_box = {}
+    def _prep():
+        try:
+            _prep_box["p"] = prepare_preview_clip(out, cfg)
+        except Exception as _e:
+            print("preview prep failed (will retry at send):", _e,
+                  flush=True)
+    _prep_thread = threading.Thread(target=_prep, daemon=True)
+    _prep_thread.start()
     verify = _run_frame_gate(out, segs, cfg, expected_dur)
+    _stage_log(f"frame gate ok={verify.get('ok')}")
     verify_summary = {
         "ok": bool(verify.get("ok")), "mode": verify.get("mode"),
         "cues_checked": len(verify.get("cue_checks") or []),
@@ -7953,8 +8066,20 @@ def main_render():
             out, cover=cover, cover_is_user=cover_is_user)
     except Exception as e:
         print("local delivery failed:", e, flush=True)
+    _stage_log(f"full delivery done={delivered}")
     if delivered:
-        send_preview_clip(out, cfg)
+        _prep_thread.join(timeout=600)
+        send_preview_clip(out, cfg, prepared=_prep_box.get("p"))
+        _stage_log("preview send done")
+        if TICKET_TS:
+            try:
+                _marker = WORK / f"done_{TICKET_TS}.json"
+                _marker.write_text(json.dumps(
+                    {"job_id": JOB_ID, "ticket_ts": TICKET_TS,
+                     "done_at": int(time.time())}), encoding="utf-8")
+                upload_asset(rel, _marker, "application/json")
+            except Exception as e:
+                print("done marker upload skipped:", e, flush=True)
         try:
             upload_asset(rel, srt_path, "application/x-subrip")
         except Exception as e:
