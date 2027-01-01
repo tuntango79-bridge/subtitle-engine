@@ -263,7 +263,7 @@ DEFAULT_CFG = {"blur_enable": True, "blur_auto": True,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
                "logo_image_b64": "", "logo_w_frac": 220 / 1080,
                "logo_x": 0.72, "logo_y": 0.01, "logo_colour": "#ffffff",
-               "logo_style": "pill", "logo_bg": True, "volume": 1.0,
+               "logo_style": "pill", "logo_shape": "rect", "logo_bg": True, "volume": 1.0,
                "preview_minutes": 5,
                "glossary": "", "sample": False}
 
@@ -313,7 +313,7 @@ def normalize_cfg(cfg):
         cfg["logo_colour"] = "#ffffff"
     if cfg.get("logo_style") not in ("pill", "outline", "shadow", "gradient", *LOGO_GRADIENTS):
         cfg["logo_style"] = "pill"
-    cfg["logo_bg"] = cfg.get("logo_bg") is not False
+        cfg["logo_bg"] = cfg.get("logo_bg") is not False; cfg["logo_shape"] = cfg.get("logo_shape") if cfg.get("logo_shape") in ("rect", "circle") else "rect"; cfg["blur_auto"] = cfg.get("blur_auto") is not False
     cfg["logo_text"] = str(cfg.get("logo_text") or "")[:40]
     # Circular image logo (base64 PNG/JPEG, no data: prefix). Cap
     # ~200k chars (~150KB image — plenty for a 220px logo); an
@@ -3559,7 +3559,7 @@ def _require_raqm():
 
 def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
     """prod.render_pngs2: FastMM-style PNG subs, NEVER truncated — the
-    font size is FIXED (never shrinks); long cues wrap to more lines."""
+    font size is FIXED (never shrinks); long cues split into sequential one-line PNGs (proportional timing), baseline anchor ls, Latin 0.9x."""
     _require_raqm()
     from PIL import Image, ImageDraw, ImageFont
     png_dir = pathlib.Path(png_dir)
@@ -3585,7 +3585,7 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
             raise RuntimeError(f"no usable Myanmar font: {last_err}")
         for path in LA_FONTS:
             try:
-                f_la = ImageFont.truetype(path, size)
+                f_la = ImageFont.truetype(path, max(1, round(size * 0.9)))  # Latin 0.9x
                 break
             except Exception as e:
                 last_err = e
@@ -3616,7 +3616,7 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
             f_my, f_la = make_fonts(size)
             asc_my, _ = f_my.getmetrics()
             asc_la, _ = f_la.getmetrics()
-            dy_la = asc_my - asc_la
+            # baseline anchor ls: asc_my is the baseline offset (Latin 0.9x)
 
             def line_w(t, _fm=f_my, _fl=f_la):
                 return sum((_fl if la else _fm).getlength(x)
@@ -3666,30 +3666,29 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
             break  # fixed size: never shrink, wrap to more lines
         stroke = max(4, size // 6)
         lh = int(size * 1.45)
-        h = lh * len(lines) + stroke * 2 + 8
-        img = Image.new("RGBA", (video_w, h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        if bg:
-            widest = max(line_w(x) for x in lines)
-            pad_x, pad_y = int(size * 0.45), int(size * 0.18)
-            x0 = max(0, (video_w - widest) / 2 - pad_x)
-            x1 = min(video_w, (video_w + widest) / 2 + pad_x)
-            d.rounded_rectangle([x0, pad_y, x1, h - pad_y],
-                                radius=int(size * 0.35),
-                                fill=(0, 0, 0, 150))
-        y = stroke + 2
-        for line in lines:
+        # One-line split: sequential one-line PNGs, cue time split
+        # proportionally to line length; common baseline anchor ls.
+        weights = [max(1, len(x)) for x in lines]; total_w = sum(weights)
+        t0, t1 = float(s["start"]), float(s["end"]); cur_t = t0
+        for idx, line in enumerate(lines):
+            nxt_t = t1 if idx == len(lines) - 1 else cur_t + (t1 - t0) * weights[idx] / total_w
+            h = lh + stroke * 2 + 8
+            img = Image.new("RGBA", (video_w, h), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            if bg:
+                widest = line_w(line)
+                pad_x, pad_y = int(size * 0.45), int(size * 0.18)
+                x0 = max(0, (video_w - widest) / 2 - pad_x)
+                x1 = min(video_w, (video_w + widest) / 2 + pad_x)
+                d.rounded_rectangle([x0, pad_y, x1, h - pad_y], radius=int(size * 0.35), fill=(0, 0, 0, 150))
             x = (video_w - line_w(line)) / 2
+            baseline = stroke + 2 + asc_my
             for t, la in runs(line):
                 f = f_la if la else f_my
-                d.text((x, y + (dy_la if la else 0)), t, font=f,
-                       fill=colour, stroke_width=stroke,
-                       stroke_fill=(0, 0, 0, 255))
+                d.text((x, baseline), t, font=f, anchor="ls", fill=colour, stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
                 x += f.getlength(t)
-            y += lh
-        p = png_dir / f"sub_{i:04d}.png"
-        img.save(p)
-        made.append((p, s["start"], s["end"]))
+            p = png_dir / f"sub_{i:04d}_{idx}.png"
+            img.save(p); made.append((p, cur_t, nxt_t)); cur_t = nxt_t
     return made
 
 
@@ -3720,21 +3719,11 @@ def render_logo_png(cfg, W, H, path):
             # the user did not ask for.
             print("logo image decode failed, no logo:", e, flush=True)
             return None
-        side = min(im.width, im.height)
-        left, top = (im.width - side) // 2, (im.height - side) // 2
-        im = im.crop((left, top, left + side, top + side))
         size = max(8, round(W * cfg["logo_w_frac"]))
-        im = im.resize((size, size), Image.LANCZOS)
-        # Circular mask supersampled 4x so the rim is anti-aliased,
-        # multiplied into any alpha the source already carries.
-        ss = 4
-        mask = Image.new("L", (size * ss, size * ss), 0)
-        ImageDraw.Draw(mask).ellipse(
-            [0, 0, size * ss - 1, size * ss - 1], fill=255)
-        mask = mask.resize((size, size), Image.LANCZOS)
-        alpha = im.getchannel("A")
-        im.putalpha(Image.composite(
-            alpha, Image.new("L", (size, size), 0), mask))
+        if cfg["logo_shape"] == "rect":  # keep aspect, no crop/mask
+            im = im.resize((size, max(1, round(size * im.height / im.width))), Image.LANCZOS)
+        else:
+            side = min(im.width, im.height); left, top = (im.width - side) // 2, (im.height - side) // 2; im = im.crop((left, top, left + side, top + side)).resize((size, size), Image.LANCZOS); ss = 4; mask = Image.new("L", (size * ss, size * ss), 0); ImageDraw.Draw(mask).ellipse([0, 0, size * ss - 1, size * ss - 1], fill=255); mask = mask.resize((size, size), Image.LANCZOS); im.putalpha(Image.composite(im.getchannel("A"), Image.new("L", (size, size), 0), mask))
         path = pathlib.Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         im.save(path)
@@ -3751,7 +3740,7 @@ def render_logo_png(cfg, W, H, path):
                                   layout_engine=ImageFont.Layout.RAQM)
     else:
         f_my = ImageFont.truetype(MY_FONT, size)
-    f_la = ImageFont.truetype(LA_FONT, size)
+    f_la = ImageFont.truetype(LA_FONT, max(1, round(size * 0.9)))  # Latin 0.9x
     parts, cur, cur_la = [], "", None
     for ch in text:
         la = ord(ch) < 0x1000
@@ -3774,13 +3763,13 @@ def render_logo_png(cfg, W, H, path):
     d = ImageDraw.Draw(img)
     if cfg["logo_bg"] and style != "gradient" and not glossy:
         d.rounded_rectangle([0, 0, w - 1 - extra, h - 1 - extra],
-                            radius=(h - extra) // 2, fill=(0, 0, 0, 110))
+                            radius=int(size * 0.18) if cfg["logo_shape"] == "rect" else (h - extra) // 2, fill=(0, 0, 0, 110))
 
     def draw_parts(draw, dx, dy, fill, sw, sfill):
         x = pad_x + stroke + dx
         for txt, la in parts:
             f = f_la if la else f_my
-            draw.text((x, pad_y + dy), txt, font=f, fill=fill,
+            draw.text((x, pad_y + dy + f_my.getmetrics()[0]), txt, font=f, anchor="ls", fill=fill,
                       stroke_width=sw, stroke_fill=sfill)
             x += f.getlength(txt)
 
@@ -3908,6 +3897,15 @@ def _blur_layers(segs, plan, w0, w1):
         y, h = plan["blur_double"] if double else plan["blur_single"]
         bw = max(2, int(W * max_wf) // 2 * 2)
         bx = (W - bw) // 2
+        if plan.get("blur_custom"):  # narrow blur to the custom box
+            cx0 = max(0, int(plan.get("bx", 0))); cx1 = min(W, cx0 + int(plan.get("bw", W)))
+            cy0 = max(0, int(plan.get("by", y))); cy1 = cy0 + int(plan.get("bh", h))
+            nx0, nx1 = max(bx, cx0), min(bx + bw, cx1)
+            ny0, ny1 = max(y, cy0), min(y + h, cy1)
+            if nx1 - nx0 >= 2 and ny1 - ny0 >= 2:
+                bx, bw, y, h = nx0, (nx1 - nx0) // 2 * 2, ny0, ny1 - ny0
+            else:
+                bx, bw, y, h = cx0, max(2, (cx1 - cx0) // 2 * 2), cy0, max(2, cy1 - cy0)
         merged = []
         for s, e in sorted(ivs):
             if merged and s - merged[-1][1] < 0.35:
@@ -4023,7 +4021,7 @@ def _render_plan(video, cfg, fallback=None):
     return {"W": W, "H": H, "MAXRATE": MAXRATE, "CRF": "20",
             "PRESET": "veryfast", "cw": cw, "ch": ch,
             "cx": cx, "cy": cy, "base_font": base_font,
-            "colour": colour, "blur": blur, "bx": bx, "by": by,
+            "colour": colour, "blur": blur, "blur_custom": not cfg.get("blur_auto", True), "bx": bx, "by": by,
             "bw": bw, "bh": bh, "band_cy": band_cy,
             "volume": cfg["volume"], "caption_bg": cfg["caption_bg"],
             "blur_single": blur_single, "blur_double": blur_double,
