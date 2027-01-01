@@ -3567,7 +3567,13 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
     probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
     max_w = int(video_w * 0.84)
 
+    _font_local = threading.local()  # per-thread font cache (parallel PNG)
     def make_fonts(size):
+        _cache = getattr(_font_local, "fonts", None)
+        if _cache is None:
+            _cache = _font_local.fonts = {}
+        if size in _cache:
+            return _cache[size]
         # Try every valid candidate: a font that passes the magic
         # check can still be truncated/corrupt for Pillow.
         f_my = f_la = None
@@ -3591,6 +3597,7 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
                 last_err = e
         if f_la is None:
             f_la = f_my
+        _cache[size] = (f_my, f_la)
         return f_my, f_la
 
     def runs(text):
@@ -3607,10 +3614,11 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
             parts.append((cur, cur_la))
         return parts
 
-    made = []
-    for i, s in enumerate(segs):
+    def _one(item):  # parallel PNG: 8 workers, order preserved by map
+        i, s = item
+        made = []
         if not s["my"].strip():
-            continue
+            return made
         size = base_font
         while True:
             f_my, f_la = make_fonts(size)
@@ -3689,7 +3697,9 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
                 x += f.getlength(t)
             p = png_dir / f"sub_{i:04d}_{idx}.png"
             img.save(p); made.append((p, cur_t, nxt_t)); cur_t = nxt_t
-    return made
+        return made
+    with ThreadPoolExecutor(max_workers=8) as _ex:
+        return [m for _part in _ex.map(_one, enumerate(segs)) for m in _part]
 
 
 
@@ -4707,7 +4717,7 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name,
                 for f in sorted(track.parent.glob("u*.png")) + [track]:
                     z.write(f, f"pngs/track/{f.name}")
         bundles[i] = zp
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=16) as ex:  # bundle16
         list(ex.map(_one, enumerate(parts)))
     return bundles
 
@@ -4776,7 +4786,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         except Exception as e:
             print("render matrix stale cleanup skipped:", e,
                   flush=True)
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        with ThreadPoolExecutor(max_workers=16) as ex:  # bundle16 upload
             list(ex.map(lambda zp: upload_asset(
                 rel, zp, "application/zip"), bundles))
         cb(0.05)
@@ -6439,7 +6449,7 @@ def _align_matrix(video, segs, nch=None, timeout_s=540):
         redispatched = 0
         found = {}
         while time.time() < deadline:
-            time.sleep(5)
+            time.sleep(2)  # poll2
             assets = {a["name"]: a for a in list_assets(rel)}
             got = want & set(assets)
             PROG.update(71 + 8 * len(got) / nch,
@@ -8416,6 +8426,14 @@ def main_render():
                   flush=True)
     _prep_thread = threading.Thread(target=_prep, daemon=True)
     _prep_thread.start()
+    _cover_box = {}
+    def _cover_prep():  # cover parallel with frame gate/upload/verify
+        try:
+            _cover_box["c"] = prepare_cover(entry, out, duration)
+        except Exception as _e:
+            print("cover prep failed (will retry at delivery):", _e, flush=True)
+    _cover_thread = threading.Thread(target=_cover_prep, daemon=True)
+    _cover_thread.start()
     verify = _run_frame_gate(out, segs, cfg, expected_dur)
     _stage_log(f"frame gate ok={verify.get('ok')}")
     verify_summary = {
@@ -8485,7 +8503,8 @@ def main_render():
                              "result": video_url,
                              "verify": verify_summary})
     PROG.update(97, "Bot ကို ပို့နေတယ်")
-    cover, cover_is_user = prepare_cover(entry, out, duration)
+    _cover_thread.join()
+    cover, cover_is_user = _cover_box.get("c") or prepare_cover(entry, out, duration)
     delivered = False
     try:
         delivered = deliver_video_file(
@@ -8495,8 +8514,9 @@ def main_render():
     _stage_log(f"full delivery done={delivered}")
     if delivered:
         _prep_thread.join(timeout=600)
-        send_preview_clip(out, cfg, prepared=_prep_box.get("p"))
-        _stage_log("preview send done")
+        _preview_thread = threading.Thread(  # done-marker parallel with preview send
+            target=lambda: send_preview_clip(out, cfg, prepared=_prep_box.get("p")), daemon=True)
+        _preview_thread.start()
         if TICKET_TS:
             try:
                 _marker = WORK / f"done_{TICKET_TS}.json"
@@ -8510,6 +8530,8 @@ def main_render():
             upload_asset(rel, srt_path, "application/x-subrip")
         except Exception as e:
             print("srt upload skipped:", e, flush=True)
+        _preview_thread.join()
+        _stage_log("preview send done")
     else:
         _do_upload()
         if upload_box.get("error"):
