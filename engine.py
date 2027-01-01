@@ -258,7 +258,7 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
 
 DEFAULT_CFG = {"blur_enable": True, "blur_auto": True,
                "blur_x": 0.1, "blur_y": 0.7475,
-               "blur_w": 0.8, "blur_h": 0.05, "blur_strength": 50, "font_size": 3.2,
+               "blur_w": 0.8, "blur_h": 0.05, "blur_strength": 50, "font_size": 2.8125, "max_lines": 2, "delay": 0.1,
                "font_colour": "#ffffff", "caption_bg": False,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
                "logo_image_b64": "", "logo_w_frac": 220 / 1080,
@@ -285,7 +285,7 @@ def normalize_cfg(cfg):
     """Settings migration + clamps. Old big blur band (h=0.175, the
     former default) shrinks to one subtitle line (h=0.09) keeping
     the band centre — a genuinely customised height is respected."""
-    cfg = {**DEFAULT_CFG, **(cfg or {})}
+    cfg = {**DEFAULT_CFG, **(cfg or {})}; cfg["font_size"] = 2.8125 if abs(float(cfg.get("font_size", 2.8125) or 2.8125) - 3.2) < 0.001 else cfg.get("font_size", 2.8125); cfg["max_lines"] = min(2, max(1, int(cfg.get("max_lines", 2) or 2))); cfg["delay"] = min(1.0, max(0.0, float(cfg.get("delay", 0.1) or 0.0)))  # font36 twoline delay
     try:
         bh = float(cfg.get("blur_h", 0.09))
         if abs(bh - 0.175) < 0.001:
@@ -3557,9 +3557,9 @@ def _require_raqm():
     return True
 
 
-def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
+def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False, max_lines=2, delay=0.1):
     """prod.render_pngs2: FastMM-style PNG subs, NEVER truncated — the
-    font size is FIXED (never shrinks); long cues split into sequential one-line PNGs (proportional timing), baseline anchor ls, Latin 0.9x."""
+    font size is FIXED (never shrinks); long cues grouped max_lines=2 per PNG (proportional timing, delay=0.1s onset), baseline anchor ls, Latin 0.9x."""
     _require_raqm()
     from PIL import Image, ImageDraw, ImageFont
     png_dir = pathlib.Path(png_dir)
@@ -3674,27 +3674,28 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
             break  # fixed size: never shrink, wrap to more lines
         stroke = max(4, size // 6)
         lh = int(size * 1.45)
-        # One-line split: sequential one-line PNGs, cue time split
+        # Two-line grouping: up to max_lines (2) lines per PNG shown together,
         # proportionally to line length; common baseline anchor ls.
-        weights = [max(1, len(x)) for x in lines]; total_w = sum(weights)
-        t0, t1 = float(s["start"]), float(s["end"]); cur_t = t0
-        for idx, line in enumerate(lines):
-            nxt_t = t1 if idx == len(lines) - 1 else cur_t + (t1 - t0) * weights[idx] / total_w
-            h = lh + stroke * 2 + 8
+        _ml = min(2, max(1, int(max_lines or 2))); groups = [lines[k:k + _ml] for k in range(0, len(lines), _ml)]; weights = [sum(max(1, len(x)) for x in g) for g in groups]; total_w = sum(weights)
+        t0, t1 = float(s["start"]), float(s["end"]); cur_t = t0 + min(max(0.0, float(delay or 0.0)), max(0.0, (t1 - t0) / 2)); span_t = t1 - cur_t  # delay=0.1 onset
+        for idx, group in enumerate(groups):
+            nxt_t = t1 if idx == len(groups) - 1 else cur_t + span_t * weights[idx] / total_w
+            h = lh * len(group) + stroke * 2 + 8
             img = Image.new("RGBA", (video_w, h), (0, 0, 0, 0))
             d = ImageDraw.Draw(img)
             if bg:
-                widest = line_w(line)
+                widest = max(line_w(x) for x in group)
                 pad_x, pad_y = int(size * 0.45), int(size * 0.18)
                 x0 = max(0, (video_w - widest) / 2 - pad_x)
                 x1 = min(video_w, (video_w + widest) / 2 + pad_x)
                 d.rounded_rectangle([x0, pad_y, x1, h - pad_y], radius=int(size * 0.35), fill=(0, 0, 0, 150))
-            x = (video_w - line_w(line)) / 2
-            baseline = stroke + 2 + asc_my
-            for t, la in runs(line):
-                f = f_la if la else f_my
-                d.text((x, baseline), t, font=f, anchor="ls", fill=colour, stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
-                x += f.getlength(t)
+            for li, line in enumerate(group):
+                x = (video_w - line_w(line)) / 2
+                baseline = stroke + 2 + asc_my + li * lh
+                for t, la in runs(line):
+                    f = f_la if la else f_my
+                    d.text((x, baseline), t, font=f, anchor="ls", fill=colour, stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
+                    x += f.getlength(t)
             p = png_dir / f"sub_{i:04d}_{idx}.png"
             img.save(p); made.append((p, cur_t, nxt_t)); cur_t = nxt_t
         return made
@@ -4019,7 +4020,7 @@ def _render_plan(video, cfg, fallback=None):
     MAXRATE = f"{kbps}k"
     print(f"render plan: {W}x{H} maxrate={MAXRATE} "
           f"src_kbps={src_kbps} duration={duration}", flush=True)
-    base_font = max(14, int(H * float(cfg.get("font_size", 3.2)) / 100))
+    base_font = max(14, int(H * float(cfg.get("font_size", 2.8125)) / 100))
     colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
     blur = bool(cfg.get("blur_enable", True))
     bx = int(W * float(cfg.get("blur_x", 0.0)))
@@ -4033,7 +4034,7 @@ def _render_plan(video, cfg, fallback=None):
             "cx": cx, "cy": cy, "base_font": base_font,
             "colour": colour, "blur": blur, "blur_custom": not cfg.get("blur_auto", True), "bx": bx, "by": by,
             "bw": bw, "bh": bh, "band_cy": band_cy,
-            "volume": cfg["volume"], "caption_bg": cfg["caption_bg"],
+            "volume": cfg["volume"], "caption_bg": cfg["caption_bg"], "max_lines": cfg.get("max_lines", 2), "delay": cfg.get("delay", 0.1),
             "blur_single": blur_single, "blur_double": blur_double,
             "blur_char_w": cfg.get("blur_char_w"),
             "src_kbps": src_kbps,
@@ -4311,7 +4312,7 @@ def render(video, segs, cfg, duration, cb):
         print(f"render cache clear skipped: {ex}", flush=True)
     pngs = render_pngs(segs, WORK / "pngs", W, plan["base_font"],
                        plan["colour"],
-                       bg=plan.get("caption_bg", False))
+                       bg=plan.get("caption_bg", False), max_lines=plan.get("max_lines", 2), delay=plan.get("delay", 0.1))
     logo_png = render_logo_png(cfg, W, H, WORK / "pngs" / "logo.png")
     if logo_png:
         from PIL import Image as _Im
@@ -4751,7 +4752,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         plan = _render_plan(src_url, cfg, fallback=(KNOWN_MEDIA.get('width'), KNOWN_MEDIA.get('height'), duration))
         pngs = render_pngs(segs, WORK / "pngs", plan["W"],
                            plan["base_font"], plan["colour"],
-                           bg=plan.get("caption_bg", False))
+                           bg=plan.get("caption_bg", False), max_lines=plan.get("max_lines", 2), delay=plan.get("delay", 0.1))
         logo_png = render_logo_png(cfg, plan["W"], plan["H"],
                                    WORK / "pngs" / "logo.png")
         plan["logo_png"] = bool(logo_png)
@@ -8063,7 +8064,7 @@ def _run_frame_gate(out, segs, cfg, expected_duration):
             old.unlink()
         pngs = render_pngs(sampled, vdir, plan["W"],
                            plan["base_font"], plan["colour"],
-                           bg=plan.get("caption_bg", False))
+                           bg=plan.get("caption_bg", False), max_lines=plan.get("max_lines", 2), delay=plan.get("delay", 0.1))
         # Pre-gap cue PNGs so every sampled gap frame can prove
         # the previous subtitle is OFF (sampled cues alone cover
         # only gaps that happen to follow a sampled cue).
@@ -8074,7 +8075,7 @@ def _run_frame_gate(out, segs, cfg, expected_duration):
             rendered = render_pngs(prev_segs, vdir / "gaps",
                                    plan["W"], plan["base_font"],
                                    plan["colour"],
-                                   bg=plan.get("caption_bg", False))
+                                   bg=plan.get("caption_bg", False), max_lines=plan.get("max_lines", 2), delay=plan.get("delay", 0.1))
             by_start = {round(a, 3): pp for pp, a, b in rendered}
             gap_pngs = [by_start.get(round(prev["start"], 3))
                         for prev in prev_segs]
