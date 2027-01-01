@@ -262,7 +262,7 @@ DEFAULT_CFG = {"blur_enable": True, "blur_auto": True,
                "font_colour": "#ffffff", "caption_bg": False,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
                "logo_image_b64": "", "logo_w_frac": 220 / 1080,
-               "logo_x": 0.72, "logo_y": 0.02, "logo_colour": "#ffffff",
+               "logo_x": 0.72, "logo_y": 0.01, "logo_colour": "#ffffff",
                "logo_style": "pill", "logo_bg": True, "volume": 1.0,
                "preview_minutes": 5,
                "glossary": "", "sample": False}
@@ -335,7 +335,7 @@ def normalize_cfg(cfg):
         cfg["logo_w_frac"] = _frac
     except Exception:
         cfg["logo_w_frac"] = 220 / 1080
-    for k, d in (("logo_x", 0.72), ("logo_y", 0.02)):
+    for k, d in (("logo_x", 0.72), ("logo_y", 0.01)):
         try:
             cfg[k] = min(0.98, max(0.0, float(cfg.get(k, d))))
         except Exception:
@@ -3559,7 +3559,7 @@ def _require_raqm():
 
 def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
     """prod.render_pngs2: FastMM-style PNG subs, NEVER truncated — the
-    font shrinks until the cue fits 2 lines (more only at floor size)."""
+    font size is FIXED (never shrinks); long cues wrap to more lines."""
     _require_raqm()
     from PIL import Image, ImageDraw, ImageFont
     png_dir = pathlib.Path(png_dir)
@@ -3627,7 +3627,7 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
             # (e.g. "ငါပျော်တယ် သူ / ဘယ်လိုနေမလဲမသိ" is wrong;
             #  "ငါပျော်တယ် / သူဘယ်လိုနေမလဲမသိဘူး" is right).
             toks = s["my"].split()
-            if line_w(s["my"]) <= max_w or len(toks) < 2:
+            if line_w(s["my"]) <= max_w:
                 lines = [s["my"]]
             else:
                 best = None
@@ -3643,6 +3643,19 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
                 else:
                     lines, cur = [], ""
                     for wtok in toks:
+                        while line_w(wtok) > max_w:  # intra-word break: fixed size, long token
+                            lo, hi = 1, len(wtok)
+                            while lo < hi:
+                                mid = (lo + hi + 1) // 2
+                                if line_w(wtok[:mid]) <= max_w:
+                                    lo = mid
+                                else:
+                                    hi = mid - 1
+                            while lo > 1 and lo < len(wtok) and (0x102B <= ord(wtok[lo]) <= 0x103E or ord(wtok[lo - 1]) == 0x1039):
+                                lo -= 1
+                            if cur:
+                                lines.append(cur); cur = ""
+                            lines.append(wtok[:lo]); wtok = wtok[lo:]
                         t = (cur + " " + wtok).strip()
                         if cur and line_w(t) > max_w:
                             lines.append(cur); cur = wtok
@@ -3650,9 +3663,7 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
                             cur = t
                     if cur:
                         lines.append(cur)
-            if len(lines) <= 2 or size <= max(12, int(base_font * 0.55)):
-                break
-            size -= 2
+            break  # fixed size: never shrink, wrap to more lines
         stroke = max(4, size // 6)
         lh = int(size * 1.45)
         h = lh * len(lines) + stroke * 2 + 8
