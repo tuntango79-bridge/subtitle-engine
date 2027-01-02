@@ -96,7 +96,7 @@ PAUSE_SPLIT = 0.8  # was 0.45: split cues into unreadable fragments
 WORK = pathlib.Path("job")
 WORK.mkdir(exist_ok=True)
 
-SYSTEM6 = r'''You are a professional English-to-Burmese subtitle translator. Translate the MEANING, not the words. Use real everyday SPOKEN Burmese (စကားပြော) — like friends actually talking to each other — NOT written/formal style (စာနဲ့ရေးတဲ့ မြန်မာ) and never stiff, AI-sounding phrasing. Use natural spoken particles where they fit (လေ, ပဲ, ကွာ, ရော, ဗျာ, နော်) and natural spoken sentence endings (တာ, တယ်, ပြီ, ဦးမယ် and similar, as people really say them). AVOID formal written markers: do not overuse ဆိုတာ, never use ဖြစ်ပါတယ် / ပါသည်, and avoid stiff full-sentence structures — sentence fragments are fine when that is how people actually talk. Self-pronoun by scene, never ငါ everywhere: ငါ only with close people (lover/friend/family), casual or angry speech; ကျနော် when polite, to a stranger/boss/elder, or asking a favour (female: ကျွန်မ likewise). Same speaker to same person keeps the same self-form unless the scene changes. Match the speaker's emotion and register — casual, joking, angry, sad — not one flat polite tone. Convert English slang and idioms into the equivalent natural Burmese expression with the same feeling; NEVER translate slang word-for-word literally. Keep every subtitle line SHORT — one breath, easy to read at a glance. Apply the glossary names EXACTLY as given. Examples of the tone you must match:
+SYSTEM6 = r'''You are a professional English-to-Burmese subtitle translator. Translate the MEANING, not the words. Use real everyday SPOKEN Burmese (စကားပြော) — like friends actually talking to each other — NOT written/formal style (စာနဲ့ရေးတဲ့ မြန်မာ) and never stiff, AI-sounding phrasing. Use natural spoken particles where they fit (လေ, ပဲ, ကွာ, ရော, ဗျာ, နော်) and natural spoken sentence endings (တာ, တယ်, ပြီ, ဦးမယ် and similar, as people really say them). AVOID formal written markers: do not overuse ဆိုတာ, never use ဖြစ်ပါတယ် / ပါသည်, and avoid stiff full-sentence structures — sentence fragments are fine when that is how people actually talk. Drop or soften formal pronouns (ကျွန်တော် / ကျွန်မ) unless the speaker's tone clearly needs them. Match the speaker's emotion and register — casual, joking, angry, sad — not one flat polite tone. Convert English slang and idioms into the equivalent natural Burmese expression with the same feeling; NEVER translate slang word-for-word literally. Keep every subtitle line SHORT — one breath, easy to read at a glance. Apply the glossary names EXACTLY as given. Examples of the tone you must match:
 EN: That party was lit, we had a blast last night.
 MY: ပါတီက အရမ်း မိုက်တာလေ၊ မနေ့ညက ပျော်လိုက်ရတာ ဆိုတာ
 EN: He's been ghosting me for a week, no cap.
@@ -258,12 +258,12 @@ MY: လာလာ သွားကြစို့ နောက်ကျတော�
 
 DEFAULT_CFG = {"blur_enable": True, "blur_auto": True,
                "blur_x": 0.1, "blur_y": 0.7475,
-               "blur_w": 0.8, "blur_h": 0.05, "blur_strength": 50, "font_size": 2.8125, "max_lines": 2, "delay": 0.1,
+               "blur_w": 0.8, "blur_h": 0.05, "blur_strength": 50, "font_size": 3.2,
                "font_colour": "#ffffff", "caption_bg": False,
                "logo_enable": True, "logo_text": "ကောင်းထက်",
                "logo_image_b64": "", "logo_w_frac": 220 / 1080,
-               "logo_x": 0.72, "logo_y": 0.01, "logo_colour": "#ffffff",
-               "logo_style": "pill", "logo_shape": "rect", "logo_bg": True, "volume": 1.0,
+               "logo_x": 0.72, "logo_y": 0.01, "logo_shape": "circle", "logo_colour": "#ffffff",
+               "logo_style": "pill", "logo_bg": True, "volume": 1.0,
                "preview_minutes": 5,
                "glossary": "", "sample": False}
 
@@ -285,7 +285,7 @@ def normalize_cfg(cfg):
     """Settings migration + clamps. Old big blur band (h=0.175, the
     former default) shrinks to one subtitle line (h=0.09) keeping
     the band centre — a genuinely customised height is respected."""
-    cfg = {**DEFAULT_CFG, **(cfg or {})}; cfg["font_size"] = 2.8125 if abs(float(cfg.get("font_size", 2.8125) or 2.8125) - 3.2) < 0.001 else cfg.get("font_size", 2.8125); cfg["max_lines"] = min(2, max(1, int(cfg.get("max_lines", 2) or 2))); cfg["delay"] = min(1.0, max(0.0, float(cfg.get("delay", 0.1) or 0.0)))  # font36 twoline delay
+    cfg = {**DEFAULT_CFG, **(cfg or {})}
     try:
         bh = float(cfg.get("blur_h", 0.09))
         if abs(bh - 0.175) < 0.001:
@@ -313,7 +313,9 @@ def normalize_cfg(cfg):
         cfg["logo_colour"] = "#ffffff"
     if cfg.get("logo_style") not in ("pill", "outline", "shadow", "gradient", *LOGO_GRADIENTS):
         cfg["logo_style"] = "pill"
-        cfg["logo_bg"] = cfg.get("logo_bg") is not False; cfg["logo_shape"] = cfg.get("logo_shape") if cfg.get("logo_shape") in ("rect", "circle") else "rect"; cfg["blur_auto"] = cfg.get("blur_auto") is not False
+    cfg["logo_bg"] = cfg.get("logo_bg") is not False
+    if cfg.get("logo_shape") not in ("circle", "rect"):
+        cfg["logo_shape"] = "circle"
     cfg["logo_text"] = str(cfg.get("logo_text") or "")[:40]
     # Circular image logo (base64 PNG/JPEG, no data: prefix). Cap
     # ~200k chars (~150KB image — plenty for a 220px logo); an
@@ -774,11 +776,6 @@ def _heartbeat_fresh(entry, now=None):
         return False
 
 
-_STAGE_T0 = time.time()
-def _stage_log(name):
-    print(f"[stage +{time.time()-_STAGE_T0:.0f}s] {name}", flush=True)
-
-
 def _claim_decision(entry, mode, run_id, ticket_ts, now=None):
     """Pure claim logic. Returns (decision, reason):
     proceed | duplicate (same ticket already terminal) |
@@ -790,17 +787,6 @@ def _claim_decision(entry, mode, run_id, ticket_ts, now=None):
         if mode == "render" and entry.get("stage") == "done" \
                 and str(entry.get("done_ticket_ts") or "") == ts:
             return "duplicate", "this export ticket already done"
-        if mode == "render" and entry.get("stage") == "done" \
-                and entry.get("delivered"):
-            # done_ticket_ts can be lost in a status upsert race
-            # (2026-12-30 duplicate export). A delivered done job
-            # never re-renders for a ticket queued before done_at;
-            # only a genuinely newer ticket (re-export) proceeds.
-            try:
-                if int(ts) <= int(float(entry.get("done_at") or 0)) * 1000:
-                    return "duplicate", "job already done+delivered"
-            except Exception:
-                pass
         if mode == "draft" and entry.get("stage") in ("draft", "done") \
                 and str(entry.get("draft_ticket_ts") or "") == ts:
             return "duplicate", "this draft ticket already done"
@@ -834,12 +820,6 @@ def _merge_status(arr, job_id, fields):
             done = True
         else:
             out.append(e)
-    # CONTENT_TOO_BIG guard: keep newest 40 entries (ours first)
-    if len(out) > 40:
-        mine = [e for e in out if isinstance(e, dict)
-                and str(e.get("id")) == str(job_id)]
-        rest = [e for e in out if e not in mine][-39:]
-        out = mine + rest
     if not done:
         entry = {"id": job_id}
         entry.update(fields)
@@ -989,8 +969,7 @@ def telegraph_upsert_status(fields):
         # Every owner status write doubles as the heartbeat, so
         # the heartbeat thread rarely needs its own page write.
         fields = {**fields, "heartbeat_at": time.time()}
-    _max_att = 2 if set(fields) <= {"pct", "label", "phase", "heartbeat_at"} else 5
-    for attempt in range(_max_att):
+    for attempt in range(5):
         try:
             arr = _telegraph_read_strict(STATUS_PATH)
             if arr is None:
@@ -2656,7 +2635,6 @@ not spoil the secret with true-identity address before the reveal
 TO THAT SPEAKER. After the speaker learns, switch and keep the
 new form consistently. Speakers who know and speakers who don't
 may correctly use different forms for the same listener.
-Self-pronoun from the scene: ငါ only close/casual/angry; ကျနော် polite/stranger/boss/asking a favour (female ကျွန်မ likewise) — never ငါ everywhere.
 If you cannot tell speaker/listener from the clip, drop the
 pronoun entirely — do not guess နင်. CONSISTENCY: the same
 speaker addressing the same person keeps the SAME address form
@@ -3387,8 +3365,13 @@ def apply_hardsub(cfg, hardsub):
     if not hardsub.get("blur_enable"):
         cfg.pop("sub_y", None)
     if hardsub.get("blur_enable") and hardsub.get("blur_y") is not None:
-        cfg["blur_x"] = 0.015
-        cfg["blur_w"] = 0.97
+        # Respect an explicitly customised narrow blur box (e.g.
+        # bottom-right watermark only, user 2027-01-01: full-width
+        # band blurred empty space). Defaults get the full band.
+        if float(cfg.get("blur_x", 0.1)) in (0.1, 0.015) and \
+                float(cfg.get("blur_w", 0.8)) in (0.8, 0.97):
+            cfg["blur_x"] = 0.015
+            cfg["blur_w"] = 0.97
         cfg["blur_y"] = hardsub["blur_y"]
         cfg["blur_h"] = hardsub["blur_h"]
         for k in ("blur_single_y", "blur_single_h", "blur_double_y",
@@ -3513,8 +3496,8 @@ def _find_font(candidates):
 _BUNDLED_FONTS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "fonts")
 MY_FONTS = _find_fonts([
-    "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Black.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Black.ttf",
     os.path.join(_BUNDLED_FONTS, "NotoSansMyanmar-Bold.ttf"),
     "~/.local/share/fonts/NotoSansMyanmar*.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf",
@@ -3557,23 +3540,17 @@ def _require_raqm():
     return True
 
 
-def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False, max_lines=2, delay=0.1):
+def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False):
     """prod.render_pngs2: FastMM-style PNG subs, NEVER truncated — the
-    font size is FIXED (never shrinks); long cues grouped max_lines=2 per PNG (proportional timing, delay=0.1s onset), baseline anchor ls, Latin 0.9x."""
+    FIXED font size, never shrinks (user 2026-12-31: uneven sizes); long cues wrap to more lines, cue-splitting upstream keeps most <=2 lines."""
     _require_raqm()
     from PIL import Image, ImageDraw, ImageFont
     png_dir = pathlib.Path(png_dir)
     png_dir.mkdir(parents=True, exist_ok=True)
     probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-    max_w = int(video_w * 0.84)
+    max_w = int(video_w * 0.94)  # one-line fit (sample v3)
 
-    _font_local = threading.local()  # per-thread font cache (parallel PNG)
     def make_fonts(size):
-        _cache = getattr(_font_local, "fonts", None)
-        if _cache is None:
-            _cache = _font_local.fonts = {}
-        if size in _cache:
-            return _cache[size]
         # Try every valid candidate: a font that passes the magic
         # check can still be truncated/corrupt for Pillow.
         f_my = f_la = None
@@ -3591,13 +3568,14 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False, max_lines=2
             raise RuntimeError(f"no usable Myanmar font: {last_err}")
         for path in LA_FONTS:
             try:
-                f_la = ImageFont.truetype(path, max(1, round(size * 0.9)))  # Latin 0.9x
+                # Latin at 0.9x Myanmar size (sample v3 approved
+                # 2027-01-01: same-size Latin sat off-baseline)
+                f_la = ImageFont.truetype(path, max(10, round(size * 0.9)))
                 break
             except Exception as e:
                 last_err = e
         if f_la is None:
             f_la = f_my
-        _cache[size] = (f_my, f_la)
         return f_my, f_la
 
     def runs(text):
@@ -3614,17 +3592,56 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False, max_lines=2
             parts.append((cur, cur_la))
         return parts
 
-    def _one(item):  # parallel PNG: 8 workers, order preserved by map
-        i, s = item
-        made = []
+    # One-line cues (user 2027-01-01): a cue too wide for one line
+    # at the fixed smaller font is split by TIME into balanced
+    # one-line parts, never wrapped to 3-4 lines, never shrunk.
+    _fm0, _fl0 = make_fonts(base_font)
+    def _w0(t):
+        return sum((_fl0 if la else _fm0).getlength(x)
+                   for x, la in runs(t))
+    expanded = []
+    for s in segs:
+        text = (s.get("my") or "").strip()
+        if not text or _w0(text) <= max_w or " " not in text:
+            expanded.append(s); continue
+        toks = text.split()
+        # Balanced parts: fewest parts, each <= max_w, widths as
+        # equal as possible (not greedy short-first-part).
+        import math as _math
+        nparts = max(2, _math.ceil(_w0(text) / max_w))
+        while True:
+            target = _w0(text) / nparts; parts = []; cur = ""
+            for tok in toks:
+                t = (cur + " " + tok).strip()
+                if cur and _w0(t) > max_w:
+                    parts.append(cur); cur = tok
+                elif cur and _w0(cur) >= target and len(parts) < nparts - 1:
+                    parts.append(cur); cur = tok
+                else:
+                    cur = t
+            if cur: parts.append(cur)
+            if all(_w0(x) <= max_w for x in parts) or nparts > len(toks):
+                break
+            nparts += 1
+        if len(parts) < 2:
+            expanded.append(s); continue
+        total = sum(len(x) for x in parts) or 1
+        t0, t1 = float(s["start"]), float(s["end"]); acc = t0
+        for j, part in enumerate(parts):
+            end = t1 if j == len(parts) - 1 else acc + (t1 - t0) * len(part) / total
+            expanded.append({**s, "my": part, "start": acc, "end": end})
+            acc = end
+    segs = expanded
+    made = []
+    for i, s in enumerate(segs):
         if not s["my"].strip():
-            return made
+            continue
         size = base_font
         while True:
             f_my, f_la = make_fonts(size)
             asc_my, _ = f_my.getmetrics()
             asc_la, _ = f_la.getmetrics()
-            # baseline anchor ls: asc_my is the baseline offset (Latin 0.9x)
+            dy_la = asc_my - asc_la
 
             def line_w(t, _fm=f_my, _fl=f_la):
                 return sum((_fl if la else _fm).getlength(x)
@@ -3649,58 +3666,69 @@ def render_pngs(segs, png_dir, video_w, base_font, colour, bg=False, max_lines=2
                 if best:
                     lines = best[1]
                 else:
+                    # Greedy wrap; a single long Burmese word can
+                    # exceed max_w alone at fixed size (697px vs
+                    # 604px measured) — break it inside the word,
+                    # never before a combining mark, so no line
+                    # ever overflows the frame.
+                    def break_long(wtok):
+                        pieces, cur = [], ""
+                        for ch in wtok:
+                            if cur and line_w(cur + ch) > max_w \
+                                    and not (0x102B <= ord(ch) <= 0x103E):
+                                pieces.append(cur); cur = ch
+                            else:
+                                cur += ch
+                        if cur:
+                            pieces.append(cur)
+                        return pieces
                     lines, cur = [], ""
                     for wtok in toks:
-                        while line_w(wtok) > max_w:  # intra-word break: fixed size, long token
-                            lo, hi = 1, len(wtok)
-                            while lo < hi:
-                                mid = (lo + hi + 1) // 2
-                                if line_w(wtok[:mid]) <= max_w:
-                                    lo = mid
-                                else:
-                                    hi = mid - 1
-                            while lo > 1 and lo < len(wtok) and (0x102B <= ord(wtok[lo]) <= 0x103E or ord(wtok[lo - 1]) == 0x1039):
-                                lo -= 1
-                            if cur:
-                                lines.append(cur); cur = ""
-                            lines.append(wtok[:lo]); wtok = wtok[lo:]
-                        t = (cur + " " + wtok).strip()
-                        if cur and line_w(t) > max_w:
-                            lines.append(cur); cur = wtok
-                        else:
-                            cur = t
+                        for piece in (break_long(wtok)
+                                      if line_w(wtok) > max_w
+                                      else [wtok]):
+                            t = (cur + " " + piece).strip() \
+                                if cur and piece == wtok else \
+                                (cur + piece if cur else piece)
+                            if cur and line_w(t) > max_w:
+                                lines.append(cur); cur = piece
+                            else:
+                                cur = t
                     if cur:
                         lines.append(cur)
-            break  # fixed size: never shrink, wrap to more lines
+            break  # fixed size: wrap, never shrink
         stroke = max(4, size // 6)
         lh = int(size * 1.45)
-        # Two-line grouping: up to max_lines (2) lines per PNG shown together,
-        # proportionally to line length; common baseline anchor ls.
-        _ml = min(2, max(1, int(max_lines or 2))); groups = [lines[k:k + _ml] for k in range(0, len(lines), _ml)]; weights = [sum(max(1, len(x)) for x in g) for g in groups]; total_w = sum(weights)
-        t0, t1 = float(s["start"]), float(s["end"]); cur_t = t0 + min(max(0.0, float(delay or 0.0)), max(0.0, (t1 - t0) / 2)); span_t = t1 - cur_t  # delay=0.1 onset
-        for idx, group in enumerate(groups):
-            nxt_t = t1 if idx == len(groups) - 1 else cur_t + span_t * weights[idx] / total_w
-            h = lh * len(group) + stroke * 2 + 8
-            img = Image.new("RGBA", (video_w, h), (0, 0, 0, 0))
-            d = ImageDraw.Draw(img)
-            if bg:
-                widest = max(line_w(x) for x in group)
-                pad_x, pad_y = int(size * 0.45), int(size * 0.18)
-                x0 = max(0, (video_w - widest) / 2 - pad_x)
-                x1 = min(video_w, (video_w + widest) / 2 + pad_x)
-                d.rounded_rectangle([x0, pad_y, x1, h - pad_y], radius=int(size * 0.35), fill=(0, 0, 0, 150))
-            for li, line in enumerate(group):
-                x = (video_w - line_w(line)) / 2
-                baseline = stroke + 2 + asc_my + li * lh
-                for t, la in runs(line):
-                    f = f_la if la else f_my
-                    d.text((x, baseline), t, font=f, anchor="ls", fill=colour, stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
-                    x += f.getlength(t)
-            p = png_dir / f"sub_{i:04d}_{idx}.png"
-            img.save(p); made.append((p, cur_t, nxt_t)); cur_t = nxt_t
-        return made
-    with ThreadPoolExecutor(max_workers=8) as _ex:
-        return [m for _part in _ex.map(_one, enumerate(segs)) for m in _part]
+        h = lh * len(lines) + stroke * 2 + 8
+        img = Image.new("RGBA", (video_w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        if bg:
+            widest = max(line_w(x) for x in lines)
+            pad_x, pad_y = int(size * 0.45), int(size * 0.18)
+            x0 = max(0, (video_w - widest) / 2 - pad_x)
+            x1 = min(video_w, (video_w + widest) / 2 + pad_x)
+            d.rounded_rectangle([x0, pad_y, x1, h - pad_y],
+                                radius=int(size * 0.35),
+                                fill=(0, 0, 0, 150))
+        # Baseline-aligned runs (anchor="ls"): Latin and Myanmar
+        # share one baseline (user 2027-01-01 screenshot: Eng sat
+        # above the Myanmar line).
+        asc_my, _ = f_my.getmetrics()
+        y = stroke + 2 + asc_my
+        for line in lines:
+            x = (video_w - line_w(line)) / 2
+            for t, la in runs(line):
+                f = f_la if la else f_my
+                kw = {} if la else {"language": "my"}
+                d.text((x, y), t, font=f, fill=colour,
+                       stroke_width=stroke,
+                       stroke_fill=(0, 0, 0, 255), anchor="ls", **kw)
+                x += f.getlength(t)
+            y += lh
+        p = png_dir / f"sub_{i:04d}.png"
+        img.save(p)
+        made.append((p, s["start"], s["end"]))
+    return made
 
 
 
@@ -3731,10 +3759,31 @@ def render_logo_png(cfg, W, H, path):
             print("logo image decode failed, no logo:", e, flush=True)
             return None
         size = max(8, round(W * cfg["logo_w_frac"]))
-        if cfg["logo_shape"] == "rect":  # keep aspect, no crop/mask
-            im = im.resize((size, max(1, round(size * im.height / im.width))), Image.LANCZOS)
-        else:
-            side = min(im.width, im.height); left, top = (im.width - side) // 2, (im.height - side) // 2; im = im.crop((left, top, left + side, top + side)).resize((size, size), Image.LANCZOS); ss = 4; mask = Image.new("L", (size * ss, size * ss), 0); ImageDraw.Draw(mask).ellipse([0, 0, size * ss - 1, size * ss - 1], fill=255); mask = mask.resize((size, size), Image.LANCZOS); im.putalpha(Image.composite(im.getchannel("A"), Image.new("L", (size, size), 0), mask))
+        if cfg.get("logo_shape") == "rect":
+            # Wordmark logo (LOLLIPOP): preserve aspect, NO square
+            # crop / circular mask — those cut the white outline
+            # corners (user 2027-01-01).
+            im = im.resize(
+                (size, max(1, round(im.height * size / im.width))),
+                Image.LANCZOS)
+            path = pathlib.Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            im.save(path)
+            return path
+        side = min(im.width, im.height)
+        left, top = (im.width - side) // 2, (im.height - side) // 2
+        im = im.crop((left, top, left + side, top + side))
+        im = im.resize((size, size), Image.LANCZOS)
+        # Circular mask supersampled 4x so the rim is anti-aliased,
+        # multiplied into any alpha the source already carries.
+        ss = 4
+        mask = Image.new("L", (size * ss, size * ss), 0)
+        ImageDraw.Draw(mask).ellipse(
+            [0, 0, size * ss - 1, size * ss - 1], fill=255)
+        mask = mask.resize((size, size), Image.LANCZOS)
+        alpha = im.getchannel("A")
+        im.putalpha(Image.composite(
+            alpha, Image.new("L", (size, size), 0), mask))
         path = pathlib.Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         im.save(path)
@@ -3751,7 +3800,7 @@ def render_logo_png(cfg, W, H, path):
                                   layout_engine=ImageFont.Layout.RAQM)
     else:
         f_my = ImageFont.truetype(MY_FONT, size)
-    f_la = ImageFont.truetype(LA_FONT, max(1, round(size * 0.9)))  # Latin 0.9x
+    f_la = ImageFont.truetype(LA_FONT, size)
     parts, cur, cur_la = [], "", None
     for ch in text:
         la = ord(ch) < 0x1000
@@ -3774,13 +3823,13 @@ def render_logo_png(cfg, W, H, path):
     d = ImageDraw.Draw(img)
     if cfg["logo_bg"] and style != "gradient" and not glossy:
         d.rounded_rectangle([0, 0, w - 1 - extra, h - 1 - extra],
-                            radius=int(size * 0.18) if cfg["logo_shape"] == "rect" else (h - extra) // 2, fill=(0, 0, 0, 110))
+                            radius=(h - extra) // 2, fill=(0, 0, 0, 110))
 
     def draw_parts(draw, dx, dy, fill, sw, sfill):
         x = pad_x + stroke + dx
         for txt, la in parts:
             f = f_la if la else f_my
-            draw.text((x, pad_y + dy + f_my.getmetrics()[0]), txt, font=f, anchor="ls", fill=fill,
+            draw.text((x, pad_y + dy), txt, font=f, fill=fill,
                       stroke_width=sw, stroke_fill=sfill)
             x += f.getlength(txt)
 
@@ -3872,6 +3921,44 @@ def _blur_layers(segs, plan, w0, w1):
     if not plan.get("blur"):
         return []
     W = plan["W"]
+    # Per-cue measured hardsub boxes (user 2027-01-02: blur plate
+    # was full-width x 0.16 tall for every cue because settings
+    # blur_x=0/blur_w=1 tripped the custom-box path, and blur ended
+    # before the English disappeared). Each seg may carry
+    # _blur_boxes=[[start,end,x,y,w,h],...] measured from the
+    # hardsub itself: exact width/height per cue (1/2/3 lines
+    # differ), end = first frame the hardsub is gone + 1 frame,
+    # so blur never ends early and never covers empty space.
+    _boxes = []
+    for _seg in segs or []:
+        for _b in _seg.get("_blur_boxes") or []:
+            try:
+                _bs, _be, _x, _y, _w, _h = (float(v) for v in _b[:6])
+            except Exception:
+                continue
+            if _be <= w0 or _bs >= w1:
+                continue
+            _boxes.append((_bs, _be, _x, _y, _w, _h))
+    if _boxes:
+        _H = plan["H"]
+        _groups = {}
+        for _bs, _be, _x, _y, _w, _h in _boxes:
+            _bx = max(0, int(W * _x) // 4 * 4)
+            _by = max(0, int(_H * _y) // 4 * 4)
+            _bw = max(8, min(W - _bx, int(W * _w) // 4 * 4))
+            _bh = max(8, min(_H - _by, int(_H * _h) // 4 * 4))
+            _groups.setdefault((_bx, _by, _bw, _bh), []).append(
+                (max(0.0, _bs - w0), min(w1 - w0, _be - w0)))
+        _layers = []
+        for (_bx, _by, _bw, _bh), _ivs in _groups.items():
+            _merged = []
+            for _s, _e in sorted(_ivs):
+                if _merged and _s - _merged[-1][1] < 0.08:
+                    _merged[-1][1] = max(_merged[-1][1], _e)
+                else:
+                    _merged.append([round(_s, 3), round(_e, 3)])
+            _layers.append([_bx, _by, _bw, _bh, _merged])
+        return _layers
     char_w = plan.get("blur_char_w")
     try:
         char_w = float(char_w) if char_w else None
@@ -3906,17 +3993,14 @@ def _blur_layers(segs, plan, w0, w1):
         if not ivs:
             continue
         y, h = plan["blur_double"] if double else plan["blur_single"]
-        bw = max(2, int(W * max_wf) // 2 * 2)
-        bx = (W - bw) // 2
-        if plan.get("blur_custom"):  # narrow blur to the custom box
-            cx0 = max(0, int(plan.get("bx", 0))); cx1 = min(W, cx0 + int(plan.get("bw", W)))
-            cy0 = max(0, int(plan.get("by", y))); cy1 = cy0 + int(plan.get("bh", h))
-            nx0, nx1 = max(bx, cx0), min(bx + bw, cx1)
-            ny0, ny1 = max(y, cy0), min(y + h, cy1)
-            if nx1 - nx0 >= 2 and ny1 - ny0 >= 2:
-                bx, bw, y, h = nx0, (nx1 - nx0) // 2 * 2, ny0, ny1 - ny0
-            else:
-                bx, bw, y, h = cx0, max(2, (cx1 - cx0) // 2 * 2), cy0, max(2, cy1 - cy0)
+        if plan.get("blur_custom"):
+            # Custom narrow box (watermark corner): use exactly
+            # the configured x/w/y/h, never widen/centre it.
+            bx, bw = plan["bx"], plan["bw"]
+            y, h = plan["by"], plan["bh"]
+        else:
+            bw = max(2, int(W * max_wf) // 2 * 2)
+            bx = (W - bw) // 2
         merged = []
         for s, e in sorted(ivs):
             if merged and s - merged[-1][1] < 0.35:
@@ -4020,7 +4104,7 @@ def _render_plan(video, cfg, fallback=None):
     MAXRATE = f"{kbps}k"
     print(f"render plan: {W}x{H} maxrate={MAXRATE} "
           f"src_kbps={src_kbps} duration={duration}", flush=True)
-    base_font = max(14, int(H * float(cfg.get("font_size", 2.8125)) / 100))
+    base_font = max(14, int(H * float(cfg.get("font_size", 3.2)) / 100))
     colour = _hex_rgb(cfg.get("font_colour", "#ffffff"))
     blur = bool(cfg.get("blur_enable", True))
     bx = int(W * float(cfg.get("blur_x", 0.0)))
@@ -4032,11 +4116,14 @@ def _render_plan(video, cfg, fallback=None):
     return {"W": W, "H": H, "MAXRATE": MAXRATE, "CRF": "20",
             "PRESET": "veryfast", "cw": cw, "ch": ch,
             "cx": cx, "cy": cy, "base_font": base_font,
-            "colour": colour, "blur": blur, "blur_custom": not cfg.get("blur_auto", True), "bx": bx, "by": by,
+            "colour": colour, "blur": blur, "bx": bx, "by": by,
             "bw": bw, "bh": bh, "band_cy": band_cy,
-            "volume": cfg["volume"], "caption_bg": cfg["caption_bg"], "max_lines": cfg.get("max_lines", 2), "delay": cfg.get("delay", 0.1),
+            "volume": cfg["volume"], "caption_bg": cfg["caption_bg"],
             "blur_single": blur_single, "blur_double": blur_double,
             "blur_char_w": cfg.get("blur_char_w"),
+            "blur_custom": not (
+                float(cfg.get("blur_x", 0.1)) in (0.1, 0.015)
+                and float(cfg.get("blur_w", 0.8)) in (0.8, 0.97)),
             "src_kbps": src_kbps,
             # Strength scales the radius but must never exceed the
             # chroma limit of the thinnest band (see _blur_radius;
@@ -4312,7 +4399,7 @@ def render(video, segs, cfg, duration, cb):
         print(f"render cache clear skipped: {ex}", flush=True)
     pngs = render_pngs(segs, WORK / "pngs", W, plan["base_font"],
                        plan["colour"],
-                       bg=plan.get("caption_bg", False), max_lines=plan.get("max_lines", 2), delay=plan.get("delay", 0.1))
+                       bg=plan.get("caption_bg", False))
     logo_png = render_logo_png(cfg, W, H, WORK / "pngs" / "logo.png")
     if logo_png:
         from PIL import Image as _Im
@@ -4470,9 +4557,7 @@ def upload_asset(release, path, ctype):
         print("asset delete skipped:", e, flush=True)
     url = release["upload_url"].split("{")[0] + f"?name={path.name}"
     with open(path, "rb") as f:
-        _sz = path.stat().st_size
-        r = requests.post(url, headers=hdr, data=f,
-                          timeout=3600 if _sz > 50_000_000 else 180)
+        r = requests.post(url, headers=hdr, data=f, timeout=3600)
     r.raise_for_status()
     return r.json()["browser_download_url"]
 
@@ -4555,7 +4640,7 @@ def delete_asset(asset_id):
     r.raise_for_status()
 
 
-def download_asset(asset, dest, parallel=True):
+def download_asset(asset, dest):
     """Download a release asset. Large assets (source.mp4 ~1.3GB)
     use 8 parallel Range streams: single-stream GitHub release
     download measured ~1.1MB/s on 2026-12-24 (19.4min for the
@@ -4568,7 +4653,7 @@ def download_asset(asset, dest, parallel=True):
            f"assets/{asset['id']}")
     size = int(asset.get("size") or 0)
     min_par = int(os.environ.get("DL_PARALLEL_MIN", str(8 << 20)))
-    if parallel and size >= min_par and not os.environ.get("DL_SINGLE"):
+    if size >= min_par and not os.environ.get("DL_SINGLE"):
         try:
             nparts = 8 if size >= (64 << 20) else 4
             part = (size + nparts - 1) // nparts
@@ -4582,7 +4667,7 @@ def download_asset(asset, dest, parallel=True):
                     return
                 h = dict(hdr, Range=f"bytes={a}-{b}")
                 with requests.get(url, headers=h, stream=True,
-                                  timeout=(10, 60)) as r:
+                                  timeout=3600) as r:
                     if r.status_code != 206:
                         raise RuntimeError(
                             f"range {i}: HTTP {r.status_code}")
@@ -4601,47 +4686,12 @@ def download_asset(asset, dest, parallel=True):
             print(f"parallel download failed ({e}); single-stream",
                   flush=True)
     with requests.get(url, headers=hdr, stream=True,
-                      timeout=(10, 60)) as r:
+                      timeout=3600) as r:
         r.raise_for_status()
         with open(dest, "wb") as f:
             for chunk in r.iter_content(1 << 20):
                 f.write(chunk)
     return dest
-
-
-def download_part_fast(asset, dest):
-    """Matrix part download via public CDN URL with stall watchdog
-    + retries. Tail evidence 2026-12-30: parts landed 12:38Z,
-    output upload started 13:43Z (next7); single-stream API-asset
-    downloads had timeout=3600 (a trickling stream could sit in
-    the tail for an hour). Direct browser_download_url is what
-    sendfile.yml used to fetch+send 503MB in 69s. Size verified;
-    any failure falls back to download_asset."""
-    size = int(asset.get("size") or 0)
-    url = asset.get("browser_download_url") or ""
-    dest = pathlib.Path(dest)
-    if url and size:
-        for attempt in range(3):
-            try:
-                t0 = time.time()
-                with requests.get(url, stream=True,
-                                  timeout=(10, 45)) as r:
-                    r.raise_for_status()
-                    with open(dest, "wb") as f:
-                        for chunk in r.iter_content(1 << 20):
-                            f.write(chunk)
-                if dest.stat().st_size != size:
-                    raise RuntimeError(
-                        f"size {dest.stat().st_size} != {size}")
-                print(f"part download {asset.get('name')} "
-                      f"{size/1e6:.0f}MB in {time.time()-t0:.0f}s",
-                      flush=True)
-                return dest
-            except Exception as e:
-                print(f"part download retry {attempt+1} "
-                      f"{asset.get('name')}: {e}", flush=True)
-    return download_asset(asset, dest, parallel=True)
-
 
 
 
@@ -4718,12 +4768,10 @@ def _build_bundles(token, parts, pngs, plan, src_url, src_name,
                 for f in sorted(track.parent.glob("u*.png")) + [track]:
                     z.write(f, f"pngs/track/{f.name}")
         bundles[i] = zp
-    with ThreadPoolExecutor(max_workers=16) as ex:  # bundle16
+    with ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(_one, enumerate(parts)))
     return bundles
 
-
-MATRIX_FAIL_REASON = [""]
 
 def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                   rel):
@@ -4752,7 +4800,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         plan = _render_plan(src_url, cfg, fallback=(KNOWN_MEDIA.get('width'), KNOWN_MEDIA.get('height'), duration))
         pngs = render_pngs(segs, WORK / "pngs", plan["W"],
                            plan["base_font"], plan["colour"],
-                           bg=plan.get("caption_bg", False), max_lines=plan.get("max_lines", 2), delay=plan.get("delay", 0.1))
+                           bg=plan.get("caption_bg", False))
         logo_png = render_logo_png(cfg, plan["W"], plan["H"],
                                    WORK / "pngs" / "logo.png")
         plan["logo_png"] = bool(logo_png)
@@ -4787,7 +4835,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
         except Exception as e:
             print("render matrix stale cleanup skipped:", e,
                   flush=True)
-        with ThreadPoolExecutor(max_workers=16) as ex:  # bundle16 upload
+        with ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(lambda zp: upload_asset(
                 rel, zp, "application/zip"), bundles))
         cb(0.05)
@@ -4832,15 +4880,7 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             print("render matrix dispatch:", r.status_code,
                   flush=True)
             if r.status_code not in (200, 204):
-                # Dispatch hiccup must never discard parts that
-                # already arrived (2026-12-30: 36/36 arrived, then
-                # 63m local fallback). Retry dispatch in-loop.
-                MATRIX_FAIL_REASON[0] = (
-                    f"dispatch HTTP {r.status_code} attempt {attempt}")
-                _stage_log("MATRIX dispatch failed, retrying "
-                           f"attempt={attempt} pending={sorted(pending)}")
-                time.sleep(20)
-                continue
+                return None
             want = {f"render_part_{token}_{i}.mp4" for i in pending}
             # Generous but bounded: 60s spans encode in well under
             # a minute, but up to 150 parts queue behind the
@@ -4859,6 +4899,33 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             # waiting for all then pulling ~1.5GB serially-ish:
             # the post-render download tail was ~74min with the
             # concat/upload on 2026-12-24.
+            dl_ex = ThreadPoolExecutor(max_workers=16)
+            dl_futs = {}
+            while time.time() < deadline:
+                time.sleep(5)
+                found = {a["name"]: a for a in list_assets(rel)}
+                got = want & set(found)
+                for i in sorted(pending):
+                    nm = f"render_part_{token}_{i}.mp4"
+                    if nm in found and i not in dl_futs:
+                        dl_futs[i] = dl_ex.submit(
+                            download_asset, found[nm], local[i])
+                done_n = len(parts) - len(pending) + len(got)
+                cb(0.05 + 0.8 * done_n / len(parts))
+                print(f"render matrix: {done_n}/{len(parts)} "
+                      "parts", flush=True)
+                if got == want:
+                    break
+            arrived = [i for i in sorted(pending)
+                       if f"render_part_{token}_{i}.mp4" in found]
+            for i in arrived:
+                dl_futs[i].result()
+            dl_ex.shutdown()
+            # Verify duration + overlays per part before trusting
+            # the concat: a truncated part or silent overlay-chain
+            # truncation must retry that part, never ship a film
+            # with a missing chunk/subtitles.
+            bad = set(pending) - set(arrived)
             def _check_part(i):
                 w0, w1 = parts[i]
                 lp = local[i]
@@ -4879,79 +4946,14 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
                           "missing", flush=True)
                     return i
                 return None
-            dl_ex = ThreadPoolExecutor(max_workers=16)
-            dl_futs = {}
-            def _dl_and_check(i):
-                # Download/verify failure != bad render. Re-download
-                # the SAME arrived part up to 3x before asking a
-                # runner to re-render it; whole-film local fallback
-                # is last resort only (36/36 arrived 2026-12-30,
-                # then 63m local re-render).
-                asset = found[f"render_part_{token}_{i}.mp4"]
-                last = None
-                for _try in range(3):
-                    try:
-                        download_part_fast(asset, local[i])
-                        if int(asset.get("size") or 0) and \
-                                local[i].stat().st_size != int(asset["size"]):
-                            raise RuntimeError("part size mismatch")
-                        _r = _check_part(i)
-                        if _r is None:
-                            return None
-                        last = f"verify bad try {_try+1}"
-                    except Exception as e:
-                        last = f"download try {_try+1}: {e}"
-                    print(f"part {i} {last}; re-download same part",
-                          flush=True)
-                    time.sleep(5)
-                _stage_log(f"MATRIX part {i} download/verify failed "
-                           f"after 3 tries: {last}")
-                return i
-            while time.time() < deadline:
-                time.sleep(5)
-                found = {a["name"]: a for a in list_assets(rel)}
-                got = want & set(found)
-                for i in sorted(pending):
-                    nm = f"render_part_{token}_{i}.mp4"
-                    if nm in found and i not in dl_futs:
-                        dl_futs[i] = dl_ex.submit(_dl_and_check, i)
-                done_n = len(parts) - len(pending) + len(got)
-                cb(0.05 + 0.8 * done_n / len(parts))
-                print(f"render matrix: {done_n}/{len(parts)} "
-                      "parts", flush=True)
-                if got == want:
-                    break
-            _stage_log(f"matrix poll done attempt={attempt} "
-                       f"arrived={len(want & set(found))}/{len(want)}")
-            arrived = [i for i in sorted(pending)
-                       if f"render_part_{token}_{i}.mp4" in found]
-            _check_bad = []
-            for i in arrived:
-                try:
-                    _r = dl_futs[i].result()
-                except Exception as e:
-                    print(f"part {i} download/check failed: {e}",
-                          flush=True)
-                    _r = i
-                if _r is not None:
-                    _check_bad.append(_r)
-            dl_ex.shutdown()
-            _stage_log("matrix download+verify done")
-            # Verify duration + overlays per part before trusting
-            # the concat: a truncated part or silent overlay-chain
-            # truncation must retry that part, never ship a film
-            # with a missing chunk/subtitles.
-            bad = (set(pending) - set(arrived)) | set(_check_bad)
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for r in ex.map(_check_part, arrived):
+                    if r is not None:
+                        bad.add(r)
             pending = bad
-            _stage_log(f"matrix verify done bad={sorted(bad)}")
             if not pending:
                 break
         if pending:
-            MATRIX_FAIL_REASON[0] = (
-                f"parts {sorted(pending)} missing/bad after "
-                "3 attempts + per-part re-downloads")
-            _stage_log("MATRIX FALLBACK LAST RESORT: "
-                       + MATRIX_FAIL_REASON[0])
             print(f"render matrix incomplete: parts "
                   f"{sorted(pending)} missing after retry — "
                   "local fallback (bundles kept for slow runners)",
@@ -4959,73 +4961,30 @@ def render_matrix(src_url, src_name, segs, cfg, duration_hint, cb,
             return None
         total = sum(ffprobe(lp, fallback=(plan['W'], plan['H'], w1 - w0))[2] for lp, (w0, w1) in zip(local, parts))
         if abs(total - duration) > 3.0:
-            # Every part already passed span+overlay verify; concat
-            # duration directives place parts at exact offsets.
-            # Container-duration drift must NOT trigger a 63m
-            # whole-film local re-render.
-            _stage_log(f"MATRIX total drift {total:.1f}s vs "
-                       f"{duration:.1f}s — concat with spans anyway")
             print(f"render matrix: total {total:.1f}s != "
-                  f"{duration:.1f}s — concat with spans anyway",
-                  flush=True)
+                  f"{duration:.1f}s", flush=True)
+            return None
         cb(0.95)
-        _stage_log("matrix concat start")
-        out = None
-        for _ctry in range(3):
-            try:
-                out = _concat_parts(local, WORK / "output.mp4",
-                                    spans=[w1 - w0 for w0, w1 in parts])
-                break
-            except Exception as _ce:
-                _stage_log(f"MATRIX concat failed try {_ctry+1}: {_ce}")
-                time.sleep(5)
-        if out is None:
-            raise RuntimeError("matrix concat failed 3x with all "
-                               "parts present")
+        out = _concat_parts(local, WORK / "output.mp4",
+                            spans=[w1 - w0 for w0, w1 in parts])
         print(f"render matrix done: {len(parts)} parts, "
               f"{total:.1f}s", flush=True)
         # Success cleanup: token-scoped bundles/parts so the
         # release does not accumulate ~1GB per export. Failure
         # paths above deliberately keep bundles (see retry note).
-        def _cleanup_bg():
-            try:
-                _junk = [a["id"] for a in list_assets(rel)
-                         if a["name"].startswith(f"render_bundle_{token}_")
-                         or a["name"].startswith(f"render_part_{token}_")]
-                with ThreadPoolExecutor(max_workers=8) as _ex:
-                    list(_ex.map(delete_asset, _junk))
-                _stage_log(f"matrix cleanup done {_junk.__len__()} assets")
-            except Exception as e:
-                print("render matrix cleanup skipped:", e, flush=True)
-        # Cleanup must never gate delivery (58 deletes sat in the
-        # serial tail; assets also survived next4, so it can fail
-        # slow). Daemon thread runs during frame gate + delivery;
-        # >2h stale sweep is the backstop.
-        threading.Thread(target=_cleanup_bg, daemon=True).start()
-        _stage_log("matrix concat done")
-        _stage_log("render matrix complete")
+        try:
+            for a in list_assets(rel):
+                if (a["name"].startswith(f"render_bundle_{token}_")
+                        or a["name"].startswith(
+                            f"render_part_{token}_")):
+                    delete_asset(a["id"])
+        except Exception as e:
+            print("render matrix cleanup skipped:", e, flush=True)
         return out
     except Exception as e:
         import traceback
-        traceback.print_exc()
-        # Salvage: if every matrix part is already on disk, concat
-        # them — never re-render the whole film locally because a
-        # post-arrival step hiccuped (2026-12-30 run 52750323128:
-        # 36/36 arrived +509s, local fallback render 63m).
-        try:
-            _pdir = WORK / "render_parts"
-            _local = sorted(_pdir.glob("part*.mp4"))
-            _good = [q for q in _local if q.stat().st_size > 100000]
-            if len(_good) >= 2 and len(_good) == len(_local):
-                _stage_log(f"MATRIX SALVAGE concat {len(_good)} "
-                           f"arrived parts after error: {e}")
-                return _concat_parts(_good, WORK / "output.mp4")
-        except Exception as _se:
-            print("matrix salvage concat failed:", _se, flush=True)
-        MATRIX_FAIL_REASON[0] = f"matrix exception: {e}"
-        _stage_log("MATRIX FALLBACK LAST RESORT: "
-                   + MATRIX_FAIL_REASON[0])
         print("render matrix failed, local fallback:", e, flush=True)
+        traceback.print_exc()
         return None
 
 
@@ -5398,27 +5357,10 @@ def _cap_duration(segs):
     return segs
 
 
-def _is_blur_dummy(seg):
-    """Watermark/hardsub blur carrier, not dialogue (2026-12-30
-    gatefix): next7's 89 dummies overlapped dialogue and
-    _cap_overlaps squeezed 21 dialogue cues <0.8s -> flash block
-    x21, film failed 3 exports. Dummies carry _blur_start/_end;
-    their start/end must never cap, merge with, or be counted
-    against dialogue."""
-    if seg.get("_watermark") or seg.get("_dummy"):
-        return True
-    en = str(seg.get("en") or "").strip().lower()
-    my = str(seg.get("my") or "").strip()
-    return en.startswith("cover english subtitle") or (
-        my in ("·", ".", "•") and seg.get("_blur_start") is not None)
-
-
 def _cap_overlaps(segs):
-    # Dialogue caps dialogue only; dummies neither cap nor capped.
-    dlg = [x for x in segs if not _is_blur_dummy(x)]
-    for i in range(len(dlg) - 1):
-        if dlg[i]["end"] > dlg[i + 1]["start"] - 0.05:
-            dlg[i]["end"] = round(dlg[i + 1]["start"] - 0.05, 3)
+    for i in range(len(segs) - 1):
+        if segs[i]["end"] > segs[i + 1]["start"] - 0.05:
+            segs[i]["end"] = round(segs[i + 1]["start"] - 0.05, 3)
     return segs
 
 
@@ -5432,10 +5374,7 @@ def _merge_short_segs(segs, max_gap=0.35, max_my=9):
     No time is invented."""
     out = []
     for s in segs:
-        if _is_blur_dummy(s):
-            out.append(dict(s))
-            continue
-        if out and not _is_blur_dummy(out[-1]):
+        if out:
             p = out[-1]
             gap = s["start"] - p["end"]
             p_my, s_my = len(p["my"].split()), len(s["my"].split())
@@ -5462,13 +5401,12 @@ def _enforce_min_duration(segs, min_dur=1.1):
     cue, never moving any start (starts are real speech onsets).
     If the next line starts sooner, the cue stays short: that is
     real fast dialogue, not a defect to paper over."""
-    dlg = [x for x in segs if not _is_blur_dummy(x)]
-    for i, s in enumerate(dlg):
+    for i, s in enumerate(segs):
         want = s["start"] + min_dur
         if s["end"] >= want:
             continue
-        limit = (dlg[i + 1]["start"] - 0.05
-                 if i + 1 < len(dlg) else want)
+        limit = (segs[i + 1]["start"] - 0.05
+                 if i + 1 < len(segs) else want)
         if limit > s["end"]:
             s["end"] = round(min(want, limit), 3)
     return segs
@@ -6198,16 +6136,15 @@ def _clean_segs(segs, fix_timing=False):
     if fix_timing:
         out = _enforce_min_duration(out)
     out = _cap_overlaps(out)
-    squeezed = [s for s in out if not _is_blur_dummy(s)
-                and s["end"] <= s["start"] + 0.05]
+    squeezed = [s for s in out
+                if s["end"] <= s["start"] + 0.05]
     if squeezed:
         print(f"_clean_segs: overlap-squeezed cues "
               f"reported+dropped x{len(squeezed)} e.g. "
               f"{[(round(s['start'], 1), (s.get('en') or s.get('my') or '')[:40]) for s in squeezed[:3]]} "
               f"— quality gate CPS/flash will block the "
               f"pattern if it repeats", flush=True)
-    return [s for s in out if _is_blur_dummy(s)
-            or s["end"] > s["start"] + 0.05]
+    return [s for s in out if s["end"] > s["start"] + 0.05]
 
 
 
@@ -6450,7 +6387,7 @@ def _align_matrix(video, segs, nch=None, timeout_s=540):
         redispatched = 0
         found = {}
         while time.time() < deadline:
-            time.sleep(2)  # poll2
+            time.sleep(5)
             assets = {a["name"]: a for a in list_assets(rel)}
             got = want & set(assets)
             PROG.update(71 + 8 * len(got) / nch,
@@ -7296,44 +7233,6 @@ def prepare_cover(entry, out_video, duration):
     return None, False
 
 
-_TGAPI_PREWARM = {}
-class _Prewarmed(Exception):
-    pass
-def _prewarm_tgapi(work_dir):
-    """Pull+start the local Bot API container in the background
-    while rendering runs, so delivery does not pay docker pull
-    serially in the tail. Cloud logOut still happens only inside
-    deliver_video_file, right before send."""
-    def _run():
-        try:
-            if not (os.environ.get("TG_API_ID")
-                    and os.environ.get("TG_API_HASH")):
-                return
-            subprocess.run(["docker", "rm", "-f", "tgapi"],
-                           capture_output=True)
-            subprocess.run(
-                ["docker", "run", "-d", "--name", "tgapi",
-                 "-p", "8081:8081", "-v", f"{work_dir}:/work",
-                 "-e", f"TELEGRAM_API_ID={os.environ['TG_API_ID']}",
-                 "-e", f"TELEGRAM_API_HASH={os.environ['TG_API_HASH']}",
-                 "-e", "TELEGRAM_LOCAL=1",
-                 "aiogram/telegram-bot-api:latest"],
-                check=True, capture_output=True, text=True)
-            for _ in range(60):
-                try:
-                    requests.get("http://127.0.0.1:8081/", timeout=5)
-                    break
-                except Exception:
-                    time.sleep(2)
-            _TGAPI_PREWARM["ready"] = True
-            _stage_log("tgapi prewarm ready")
-        except Exception as ex:
-            print("tgapi prewarm failed (delivery will start it):",
-                  ex, flush=True)
-    _TGAPI_PREWARM["thread"] = threading.Thread(target=_run, daemon=True)
-    _TGAPI_PREWARM["thread"].start()
-
-
 def deliver_video_file(path, cover=None, cover_is_user=False):
     """Send a finished video to CHAT_ID as ONE Telegram file through
     a LOCAL Bot API server (2 GB limit) instead of the cloud Bot API
@@ -7378,19 +7277,9 @@ def deliver_video_file(path, cover=None, cover_is_user=False):
     started = False
     logged_out = False
     try:
-        _pw = _TGAPI_PREWARM.get("thread")
-        if _pw and _pw.is_alive() and not _TGAPI_PREWARM.get("skip_run"):
-            _pw.join(timeout=180)  # prewarm overlaps render; usually done
-        if _TGAPI_PREWARM.get("skip_run"):
-            started = True
-        elif _TGAPI_PREWARM.get("ready"):
-            print("local delivery: using prewarmed tgapi", flush=True)
-            started = True
-            raise _Prewarmed()
-        if not _TGAPI_PREWARM.get("skip_run"):
-            subprocess.run(["docker", "rm", "-f", "tgapi"],
-                           capture_output=True)
-            subprocess.run(
+        subprocess.run(["docker", "rm", "-f", "tgapi"],
+                       capture_output=True)
+        subprocess.run(
             ["docker", "run", "-d", "--name", "tgapi",
              "-p", "8081:8081",
              "-v", f"{path.parent}:/work",
@@ -7440,10 +7329,8 @@ def deliver_video_file(path, cover=None, cover_is_user=False):
                  "caption": "ပြီးပြီ ✓"}
         if thumb is not None:
             vdata["thumbnail"] = f"file:///work/{thumb.name}"
-        _stage_log(f"sendVideo start {path.stat().st_size} bytes")
         r = requests.post(f"{local}/sendVideo", data=vdata,
                           timeout=3600)
-        _stage_log("sendVideo response")
         res = r.json()
         print("local sendVideo ok:", res.get("ok"), flush=True)
         if not res.get("ok"):
@@ -7490,14 +7377,6 @@ def deliver_video_file(path, cover=None, cover_is_user=False):
             except Exception as e:
                 print("cover photo failed:", e, flush=True)
         return bool(res.get("ok"))
-    except _Prewarmed:
-        # Container already up from prewarm; jump to logOut/send
-        # by re-entering with prewarm flag cleared and started set
-        # via a second pass that skips docker run.
-        _TGAPI_PREWARM["ready"] = False
-        _TGAPI_PREWARM["skip_run"] = True
-        return deliver_video_file(path, cover=cover,
-                                  cover_is_user=cover_is_user)
     except Exception as e:
         print("local delivery error:", e, flush=True)
         return False
@@ -7541,12 +7420,12 @@ def _send_preview_file(clip, thumb, caption, secs):
     sendDocument with backoff. Returns (ok, via, message_id)."""
     delays = []
     for x in os.environ.get("PREVIEW_RETRY_DELAYS",
-                            "5,15,45").split(","):
+                            "20,60,180").split(","):
         try:
             delays.append(max(0.0, float(x)))
         except Exception:
             pass
-    routes = [("sendVideo", "video"), ("sendDocument", "document")]  # video FIRST; document only if sendVideo fails all retries (2026-12-30 document-preview fault)
+    routes = [("sendVideo", "video"), ("sendDocument", "document")]
     for method, field in routes:
         for attempt in range(len(delays) + 1):
             try:
@@ -7586,44 +7465,7 @@ def _send_preview_file(clip, thumb, caption, secs):
     return False, None, None
 
 
-def prepare_preview_clip(out, cfg):
-    """Encode preview clip+thumb only (no send). Run in a thread
-    during frame-gate/delivery so its encode overlaps the tail;
-    send_prepared_preview() sends it after full delivery."""
-    try:
-        mins = int(cfg.get("preview_minutes", 5) or 0)
-    except Exception:
-        mins = 5
-    if mins <= 0:
-        return None
-    secs = mins * 60
-    clip = WORK / "preview_clip.mp4"
-    thumb = WORK / "preview_thumb.jpg"
-    kbps = max(400, min(3000, int(45000 * 8 / secs) - 128))
-    subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out),
-         "-t", str(secs),
-         "-vf", "scale=720:1280:force_original_aspect_ratio=decrease"
-                ":flags=lanczos,"
-                "pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-         "-profile:v", "high", "-level", "4.1",
-         "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k",
-         "-c:a", "aac", "-b:a", "128k",
-         "-movflags", "+faststart", str(clip)], check=True)
-    _cover = WORK / "cover.jpg"
-    _thumb_src = str(_cover) if _cover.exists() and _cover.stat().st_size > 1000 else str(clip)
-    _thumb_ss = [] if _thumb_src == str(_cover) else ["-ss", str(min(10, secs // 2))]
-    subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", *_thumb_ss,
-         "-i", _thumb_src,
-         "-frames:v", "1", "-vf", "scale=180:320",
-         "-q:v", "5", str(thumb)], check=True)
-    _stage_log("preview clip prepared")
-    return clip, thumb, secs, mins
-
-
-def send_preview_clip(out, cfg, prepared=None):
+def send_preview_clip(out, cfg):
     """After export delivery: cut first preview_minutes (0=off) from
     the finished output, 720x1280 HD + thumbnail, send to chat with
     retry + delivered flag. Non-fatal: any failure is logged,
@@ -7641,13 +7483,30 @@ def send_preview_clip(out, cfg, prepared=None):
               "skipping", flush=True)
         return True
     try:
-        if prepared:
-            clip, thumb, secs, mins = prepared
-        else:
-            _p = prepare_preview_clip(out, cfg)
-            if not _p:
-                return False
-            clip, thumb, secs, mins = _p
+        secs = mins * 60
+        clip = WORK / "preview_clip.mp4"
+        thumb = WORK / "preview_thumb.jpg"
+        # keep under cloud Bot API 50MB for any chosen length, but at
+        # full 720x1280 HD — the old 480x854/crf28 clip looked blurry
+        # even when the finished film was clear.
+        kbps = max(400, min(3000, int(45000 * 8 / secs) - 128))
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out),
+             "-t", str(secs),
+             "-vf", "scale=720:1280:force_original_aspect_ratio=decrease"
+                    ":flags=lanczos,"
+                    "pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+             "-profile:v", "high", "-level", "4.1",
+             "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k",
+             "-c:a", "aac", "-b:a", "128k",
+             "-movflags", "+faststart", str(clip)],
+            check=True)
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error",
+             "-ss", str(min(10, secs // 2)), "-i", str(clip),
+             "-frames:v", "1", "-vf", "scale=180:320",
+             "-q:v", "5", str(thumb)], check=True)
         ok, via, mid = _send_preview_file(
             clip, thumb, f"Preview {mins} မိနစ် ✓", secs)
         if ok:
@@ -7772,229 +7631,6 @@ def build_cut_video(src, kept, out_path):
     return out_path
 
 
-def _gate_repair_export(segs, speech=None):
-    """Mechanical pre-gate repair (2026-12-30 gatefix), export
-    path: (a) median timing shift from VAD onsets before the
-    gate can block on a consistent offset (next7 median -0.23s
-    blocked as scatter because auto-shift needed >=0.35);
-    (b) flash cues <0.8s extended into gaps / start pulled into
-    prev gap / merged only same-breath (gap<=0.35, no sentence
-    end = no speaker merge), text preserved; (c) watermark
-    dummies relocated into dialogue gaps (or onto a long cue)
-    inside their _blur window so no gate overlap-cap can squeeze
-    dialogue, blur interval unchanged/continuous. Returns
-    (segs, fixes)."""
-    import statistics as _st
-    fixes = []
-    segs = [dict(x) for x in segs]
-    dlg = sorted([x for x in segs if not _is_blur_dummy(x)],
-                 key=lambda x: x["start"])
-    dum = [x for x in segs if _is_blur_dummy(x)]
-    # (a) median shift
-    if speech and dlg:
-        onsets = sorted(a + 0.29 for a, _b in speech)
-        import bisect as _bis
-        offs, prev_end = [], -99.0
-        for x in dlg:
-            isolated = x["start"] - prev_end > 1.0
-            prev_end = max(prev_end, x["end"])
-            if not isolated:
-                continue
-            k = _bis.bisect_left(onsets, x["start"])
-            cands = [onsets[j] for j in (k - 1, k)
-                     if 0 <= j < len(onsets)]
-            if cands:
-                best = min(cands, key=lambda o: abs(o - x["start"]))
-                if abs(best - x["start"]) <= 2.5:
-                    offs.append(x["start"] - best)
-        if len(offs) >= 15:
-            med = _st.median(offs)
-            q = sorted(offs)
-            iqr = q[(3 * len(q)) // 4] - q[len(q) // 4]
-            if 0.12 <= abs(med) <= 0.6 and iqr <= 0.6:
-                for x in dlg:
-                    x["start"] = round(max(0.0, x["start"] - med), 3)
-                    x["end"] = round(max(x["start"] + 0.05,
-                                         x["end"] - med), 3)
-                fixes.append(f"gate-repair median timing shift "
-                             f"{-med:+.2f}s (n={len(offs)})")
-    # (a2) snap isolated starts far from any onset (severe tail)
-    if speech and dlg:
-        onsets = sorted(a + 0.29 for a, _b in speech)
-        import bisect as _bis2
-        snapped = 0
-        dlg.sort(key=lambda x: x["start"])
-        for i, x in enumerate(dlg):
-            prev_end = dlg[i - 1]["end"] if i else -99.0
-            if x["start"] - prev_end <= 1.0:
-                continue
-            k = _bis2.bisect_left(onsets, x["start"])
-            cands = [onsets[j] for j in (k - 1, k)
-                     if 0 <= j < len(onsets)]
-            if not cands:
-                continue
-            best = min(cands, key=lambda o: abs(o - x["start"]))
-            nxt = dlg[i + 1]["start"] if i + 1 < len(dlg) else 1e18
-            if 0.2 < abs(x["start"] - best) <= 2.5 \
-                    and prev_end + 0.02 <= best < nxt - 0.05:
-                x["start"] = round(best, 3)
-                if x["end"] < x["start"] + 0.3:
-                    x["end"] = round(min(nxt - 0.05,
-                                         x["start"] + 0.3), 3)
-                snapped += 1
-        if snapped:
-            fixes.append(f"gate-repair VAD snap isolated starts x{snapped}")
-    # (b) flash repair loop
-    merged = extended = 0
-    for _round in range(4):
-        dlg.sort(key=lambda x: x["start"])
-        changed = False
-        i = 0
-        while i < len(dlg):
-            x = dlg[i]
-            dur = x["end"] - x["start"]
-            if dur >= 0.8:
-                i += 1
-                continue
-            nxt = dlg[i + 1] if i + 1 < len(dlg) else None
-            prv = dlg[i - 1] if i > 0 else None
-            # extend end into following gap
-            limit = (nxt["start"] - 0.05) if nxt else x["start"] + 0.9
-            if limit >= x["start"] + 0.85:
-                x["end"] = round(min(x["start"] + 0.9, limit), 3)
-                extended += 1; changed = True; i += 1; continue
-            # pull start into previous gap
-            floor = (prv["end"] + 0.05) if prv else 0.0
-            if x["end"] - 0.85 >= floor:
-                x["start"] = round(x["end"] - 0.85, 3)
-                extended += 1; changed = True; i += 1; continue
-            # merge same-breath neighbour only (no speaker merge:
-            # gap<=0.35 and prev does not end a sentence, or the
-            # flash cue itself is a fragment without sentence end)
-            done = False
-            for j in (i + 1, i - 1):
-                if not (0 <= j < len(dlg)):
-                    continue
-                a, b = (x, dlg[j]) if j > i else (dlg[j], x)
-                gap = b["start"] - a["end"]
-                if gap > 0.35:
-                    continue
-                if re.search(r"[.!?…]$", str(a.get("en") or "").strip()) \
-                        and len(str(a.get("en") or "").split()) > 2:
-                    continue
-                if len(str(a.get("my") or "")) + len(str(b.get("my") or "")) > 110:
-                    continue
-                a["en"] = ((a.get("en") or "") + " " + (b.get("en") or "")).strip()
-                a["my"] = ((a.get("my") or "") + " " + (b.get("my") or "")).strip()
-                a["end"] = max(a["end"], b["end"])
-                if a["end"] - a["start"] < 0.85:
-                    a["end"] = round(a["start"] + 0.85, 3)
-                dlg.pop(max(i, j))
-                merged += 1; changed = True; done = True
-                break
-            if not done:
-                # last resort: readable duration overlapping the
-                # gap edge; dialogue-only cap keeps >=0.85 by
-                # construction of the next start check above, so
-                # extend and let _cap_overlaps trim to next-0.05
-                # only if that still leaves >=0.8
-                if nxt and nxt["start"] - 0.05 - x["start"] >= 0.8:
-                    x["end"] = round(nxt["start"] - 0.05, 3)
-                    extended += 1; changed = True
-                i += 1
-        if not changed:
-            break
-    if merged:
-        fixes.append(f"gate-repair flash merge x{merged} (text preserved)")
-    if extended:
-        fixes.append(f"gate-repair flash extend x{extended}")
-    # (c) relocate dummies into gaps inside blur window
-    moved = 0
-    dlg.sort(key=lambda x: x["start"])
-    for d in dum:
-        bs = float(d.get("_blur_start", d["start"]))
-        be = float(d.get("_blur_end", d["end"]))
-        want = max(0.9, min(1.6, d["end"] - d["start"]))
-        # already in a gap?
-        def _in_gap(a, b):
-            return not any(x["start"] < b and x["end"] > a for x in dlg)
-        if _in_gap(d["start"], d["end"]) and d["end"] - d["start"] >= 0.85:
-            continue
-        placed = None
-        # ride a dialogue start: dummy start == cue start keeps
-        # gate timing sample clean (gap dummies polluted it with
-        # arbitrary offsets -> severe tail), end +0.85 sorts the
-        # dummy before its cue so overlap caps squeeze only it
-        ride = [x for x in dlg if x["end"] - x["start"] >= 0.9
-                and bs <= x["start"] <= be]
-        if ride:
-            c = ride[len(ride) // 2]
-            d["start"] = c["start"]
-            d["end"] = round(c["start"] + 0.85, 3)
-            moved += 1
-            continue
-        bounds = [(bs, dlg[0]["start"] if dlg else be)]
-        for a, b in zip(dlg, dlg[1:]):
-            bounds.append((a["end"] + 0.05, b["start"] - 0.05))
-        if dlg:
-            bounds.append((dlg[-1]["end"] + 0.05, be))
-        for a, b in bounds:
-            a2, b2 = max(a, bs), min(b, be)
-            if b2 - a2 >= 0.9:
-                placed = (round(a2, 3), round(min(b2, a2 + want), 3))
-                break
-        if placed is None:
-            # ride a long dialogue cue in-window: dummy start/end
-            # == cue start/end, so no cap can squeeze dialogue
-            long_cues = [x for x in dlg if x["end"] - x["start"] >= 0.9
-                         and bs <= x["start"] and x["end"] <= be + 1.0]
-            if long_cues:
-                c = max(long_cues, key=lambda x: x["end"] - x["start"])
-                placed = (c["start"], c["end"])
-        if placed:
-            d["start"], d["end"] = placed
-            moved += 1
-    if moved:
-        fixes.append(f"gate-repair watermark dummies relocated x{moved} "
-                     f"(blur intervals unchanged)")
-    # second snap with gate's own isolation definition (prev_end
-    # over ALL segs incl. relocated dummies) so severe-tail
-    # sample matches what best_gate will measure
-    if speech:
-        onsets = sorted(a + 0.29 for a, _b in speech)
-        import bisect as _bis3
-        snapped2 = 0
-        for _snap_round in range(4):
-            allsegs = sorted(dlg + dum, key=lambda x: x["start"])
-            prev_end = -99.0
-            dlg_sorted = sorted(dlg, key=lambda x: x["start"])
-            for x in allsegs:
-                isolated = x["start"] - prev_end > 1.0
-                prev_end = max(prev_end, x["end"])
-                if _is_blur_dummy(x) or not isolated:
-                    continue
-                k = _bis3.bisect_left(onsets, x["start"])
-                cands = [onsets[j] for j in (k - 1, k)
-                         if 0 <= j < len(onsets)]
-                if not cands:
-                    continue
-                best = min(cands, key=lambda o: abs(o - x["start"]))
-                idx = dlg_sorted.index(x)
-                nxt = (dlg_sorted[idx + 1]["start"]
-                       if idx + 1 < len(dlg_sorted) else 1e18)
-                if 0.2 < abs(x["start"] - best) <= 2.5 and best < nxt - 0.05:
-                    x["start"] = round(best, 3)
-                    if x["end"] < x["start"] + 0.85:
-                        x["end"] = round(min(nxt - 0.05,
-                                             x["start"] + 0.85), 3)
-                    snapped2 += 1
-        if snapped2:
-            fixes.append(f"gate-repair VAD snap (gate sample) x{snapped2}")
-    out = sorted(dlg + dum, key=lambda x: (x["start"], x["end"]))
-    return _cap_overlaps(out), fixes
-
-
-
 def _run_quality_gate(segs, speech=None, weak=None,
                       confirmed_missing=None, allow_shift=True,
                       where=""):
@@ -8064,7 +7700,7 @@ def _run_frame_gate(out, segs, cfg, expected_duration):
             old.unlink()
         pngs = render_pngs(sampled, vdir, plan["W"],
                            plan["base_font"], plan["colour"],
-                           bg=plan.get("caption_bg", False), max_lines=plan.get("max_lines", 2), delay=plan.get("delay", 0.1))
+                           bg=plan.get("caption_bg", False))
         # Pre-gap cue PNGs so every sampled gap frame can prove
         # the previous subtitle is OFF (sampled cues alone cover
         # only gaps that happen to follow a sampled cue).
@@ -8075,7 +7711,7 @@ def _run_frame_gate(out, segs, cfg, expected_duration):
             rendered = render_pngs(prev_segs, vdir / "gaps",
                                    plan["W"], plan["base_font"],
                                    plan["colour"],
-                                   bg=plan.get("caption_bg", False), max_lines=plan.get("max_lines", 2), delay=plan.get("delay", 0.1))
+                                   bg=plan.get("caption_bg", False))
             by_start = {round(a, 3): pp for pp, a, b in rendered}
             gap_pngs = [by_start.get(round(prev["start"], 3))
                         for prev in prev_segs]
@@ -8084,36 +7720,9 @@ def _run_frame_gate(out, segs, cfg, expected_duration):
             gap_pngs=gap_pngs,
             expected_duration=expected_duration)
     except Exception as e:
-        # checker error alone is not evidence subtitles are
-        # missing; warn + deliver (gatefix 2026-12-30)
-        report = {"ok": True, "raw_ok": False, "mode": "mask",
-                  "cue_checks": [], "gap_checks": [],
-                  "failures": [],
-                  "warnings": [f"frame gate error: {e}"]}
-    # Gatefix 2026-12-30: a finished film must not die on weak
-    # frame evidence (next5/next7 false positives cost hours and
-    # manual delivery). Block only on strong evidence: duration
-    # mismatch, or >=3 sampled cues missing AND >=25% of sampled,
-    # or >=3 stuck-gap frames. Anything else = warn + deliver,
-    # failures kept in report["warnings"] for the record.
-    if not report["ok"]:
-        cue_bad = sum(1 for c in report.get("cue_checks") or []
-                      if not c.get("ok"))
-        cue_n = len(report.get("cue_checks") or [])
-        gap_bad = sum(1 for c in report.get("gap_checks") or []
-                      if not c.get("ok"))
-        dur_bad = any(str(f).startswith("duration ")
-                      for f in report.get("failures") or [])
-        strong = dur_bad or gap_bad >= 3 or (
-            cue_bad >= 3 and cue_n and cue_bad / cue_n >= 0.25)
-        report["raw_ok"] = False
-        if not strong:
-            report["warnings"] = report.get("failures") or []
-            report["failures"] = []
-            report["ok"] = True
-            print("FRAME GATE: WARN (weak evidence, delivering):",
-                  report["warnings"], flush=True)
-            return report
+        report = {"ok": False, "mode": "mask", "cue_checks": [],
+                  "gap_checks": [],
+                  "failures": [f"frame gate error: {e}"]}
     print("FRAME GATE:", "PASS" if report["ok"] else "FAIL",
           report.get("failures"), flush=True)
     return report
@@ -8122,11 +7731,12 @@ def _run_frame_gate(out, segs, cfg, expected_duration):
 def _export_seg(s):
     out = {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)),
            "en": s.get("en", ""), "my": s.get("my", "")}
-    for k in ("_blur_start", "_blur_end", "_watermark",
-              "_wide", "_force_double"):
-        if s.get(k) is not None:
-            out[k] = (float(s[k]) if k.startswith("_blur")
-                      else s[k])
+    for k in ("_blur_start", "_blur_end"):
+        try:
+            if s.get(k) is not None:
+                out[k] = float(s[k])
+        except (TypeError, ValueError):
+            pass
     return out
 
 def main_render():
@@ -8229,16 +7839,6 @@ def main_render():
         assets = list_assets(rel)
     except Exception as e:
         fail("GitHub release", e)
-    # Done-marker: a previous run that delivered this exact ticket
-    # uploaded done_<ticket_ts>.json. Status entry can be lost in
-    # an upsert race (2026-12-30 duplicate), the release asset
-    # cannot — never re-export a delivered ticket.
-    if TICKET_TS and any(a["name"] == f"done_{TICKET_TS}.json"
-                         for a in assets):
-        print(f"duplicate suppressed: done marker for ticket "
-              f"{TICKET_TS} already in release", flush=True)
-        return
-    _prewarm_tgapi(str(pathlib.Path(WORK).resolve()))
     src_asset = next((a for a in assets
                       if a["name"] == "source.mp4"), None) or next(
         (a for a in assets if a["name"].startswith("source")
@@ -8335,9 +7935,6 @@ def main_render():
         except Exception as e:
             print("quality gate audio witness skipped:", e,
                   flush=True)
-    segs, _gfix = _gate_repair_export(segs, speech=_q_speech or None)
-    if _gfix:
-        print(f"gate-repair: {_gfix}", flush=True)
     segs, _q = _run_quality_gate(
         segs, speech=_q_speech or None, weak=_q_weak or None,
         allow_shift=False, where=f"render {JOB_ID}")
@@ -8382,12 +7979,7 @@ def main_render():
     if out is None:
         # Fallback: original single-runner render, source downloaded
         # in full exactly as before the matrix existed.
-        print("render: MATRIX FAILED, local single-runner fallback "
-              f"LAST RESORT reason={MATRIX_FAIL_REASON[0] or 'unknown'}",
-              flush=True)
-        _stage_log("local fallback render start LAST RESORT "
-                   f"reason={MATRIX_FAIL_REASON[0] or 'unknown'}")
-        PROG.update(25, "Matrix မအောင်လို့ တစ်စက်တည်း ပြန်လုပ်နေတယ်")
+        print("render: local single-runner path", flush=True)
         video = local_cut or (WORK / src_asset["name"])
         if not local_cut:
             try:
@@ -8417,26 +8009,7 @@ def main_render():
             expected_dur = min(duration, ffprobe(src_url, fallback=(KNOWN_MEDIA.get("width"), KNOWN_MEDIA.get("height"), duration))[2])
         except Exception:
             pass
-    _stage_log("render done, frame gate + preview prep overlap")
-    _prep_box = {}
-    def _prep():
-        try:
-            _prep_box["p"] = prepare_preview_clip(out, cfg)
-        except Exception as _e:
-            print("preview prep failed (will retry at send):", _e,
-                  flush=True)
-    _prep_thread = threading.Thread(target=_prep, daemon=True)
-    _prep_thread.start()
-    _cover_box = {}
-    def _cover_prep():  # cover parallel with frame gate/upload/verify
-        try:
-            _cover_box["c"] = prepare_cover(entry, out, duration)
-        except Exception as _e:
-            print("cover prep failed (will retry at delivery):", _e, flush=True)
-    _cover_thread = threading.Thread(target=_cover_prep, daemon=True)
-    _cover_thread.start()
     verify = _run_frame_gate(out, segs, cfg, expected_dur)
-    _stage_log(f"frame gate ok={verify.get('ok')}")
     verify_summary = {
         "ok": bool(verify.get("ok")), "mode": verify.get("mode"),
         "cues_checked": len(verify.get("cue_checks") or []),
@@ -8504,53 +8077,26 @@ def main_render():
                              "result": video_url,
                              "verify": verify_summary})
     PROG.update(97, "Bot ကို ပို့နေတယ်")
-    _cover_thread.join()
-    cover, cover_is_user = _cover_box.get("c") or prepare_cover(entry, out, duration)
+    cover, cover_is_user = prepare_cover(entry, out, duration)
     delivered = False
     try:
         delivered = deliver_video_file(
             out, cover=cover, cover_is_user=cover_is_user)
     except Exception as e:
         print("local delivery failed:", e, flush=True)
-    _stage_log(f"full delivery done={delivered}")
     if delivered:
-        _prep_thread.join(timeout=600)
-        _preview_thread = threading.Thread(  # done-marker parallel with preview send
-            target=lambda: send_preview_clip(out, cfg, prepared=_prep_box.get("p")), daemon=True)
-        _preview_thread.start()
-        if TICKET_TS:
-            try:
-                _marker = WORK / f"done_{TICKET_TS}.json"
-                _marker.write_text(json.dumps(
-                    {"job_id": JOB_ID, "ticket_ts": TICKET_TS,
-                     "done_at": int(time.time())}), encoding="utf-8")
-                upload_asset(rel, _marker, "application/json")
-            except Exception as e:
-                print("done marker upload skipped:", e, flush=True)
+        send_preview_clip(out, cfg)
         try:
             upload_asset(rel, srt_path, "application/x-subrip")
         except Exception as e:
             print("srt upload skipped:", e, flush=True)
-        _preview_thread.join()
-        _stage_log("preview send done")
     else:
         _do_upload()
         if upload_box.get("error"):
             fail("GitHub သို့ တင်", upload_box["error"])
         video_url = upload_box.get("url") or video_url
-    # Watchdog fields (2026-12-30): done_at + preview_expected +
-    # output_size let the watcher rescue a missing preview
-    # without the user chasing it, and only for recent jobs.
-    try:
-        _out_size = pathlib.Path(out).stat().st_size
-    except Exception:
-        _out_size = 0
     fields = {"title": title, "stage": "done", "pct": 100,
               "result": video_url, "delivered": bool(delivered),
-              "done_at": int(time.time()),
-              "output_size": _out_size,
-              "preview_expected": bool(
-                  int(cfg.get("preview_minutes", 5) or 0) > 0),
               "label": "ပြီးပါပြီ ✓", "verify": verify_summary,
               "ticket_snapshot": None,
               **({"done_ticket_ts": TICKET_TS} if TICKET_TS
